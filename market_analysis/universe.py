@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from .data import DataValidationError
-from .fx import fx_resolution
+from .fx import DEFAULT_FX_MAX_AGE_DAYS, fx_resolution
 from .models import AssetSpec, FxPairSpec
 
 
@@ -32,6 +32,7 @@ class ExecutionSettings:
     default_slippage_bps: float = 1.0
     cash_buffer: float = 0.01
     fx_fee_bps: float = 0.0
+    fx_max_age_days: int = DEFAULT_FX_MAX_AGE_DAYS
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,7 +349,7 @@ def _parse_execution(root: dict[str, Any]) -> ExecutionSettings:
     _reject_unknown(
         "execution",
         section,
-        {"default_fee_bps", "default_slippage_bps", "cash_buffer", "fx_fee_bps"},
+        {"default_fee_bps", "default_slippage_bps", "cash_buffer", "fx_fee_bps", "fx_max_age_days"},
     )
     default_fee_bps = _number(
         "execution",
@@ -378,11 +379,19 @@ def _parse_execution(root: dict[str, Any]) -> ExecutionSettings:
     )
     if fx_fee_bps < 0.0:
         _error("execution", "fx_fee_bps", "doit être positif ou nul.")
+    fx_max_age_days = _integer(
+        "execution",
+        "fx_max_age_days",
+        _value("execution", section, "fx_max_age_days", DEFAULT_FX_MAX_AGE_DAYS),
+    )
+    if fx_max_age_days < 0:
+        _error("execution", "fx_max_age_days", "doit être positif ou nul.")
     return ExecutionSettings(
         default_fee_bps,
         default_slippage_bps,
         cash_buffer,
         fx_fee_bps,
+        fx_max_age_days,
     )
 
 

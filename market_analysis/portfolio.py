@@ -397,6 +397,23 @@ class _BenchmarkEngine:
                     f"Les frais et le slippage du benchmark {state.spec.symbol} doivent être < 10000 bps."
                 )
 
+        # Standalone benchmark bars can arrive between two portfolio slices. Use a
+        # separate cursor so those bars cannot see quotes from the later slice.
+        self._owns_fx = (
+            self.mode == "asset"
+            and next(iter(self.states.values())).spec.currency != universe.portfolio.base_currency
+        )
+        if self._owns_fx:
+            self.fx = FxConverter(
+                universe.portfolio.base_currency,
+                universe.fx_rates,
+                max_age_days=universe.execution.fx_max_age_days,
+            )
+
+    def close(self) -> None:
+        if self._owns_fx:
+            self.fx.close()
+
     def _fee_rates(self, state: _BenchmarkAssetState) -> tuple[float, float, float]:
         fee_rate = self.universe.effective_fee_bps(state.spec) / 10_000.0
         slippage_rate = self.universe.effective_slippage_bps(state.spec) / 10_000.0
@@ -439,6 +456,10 @@ class _BenchmarkEngine:
         for state in self.states.values():
             if state.quantity <= 0.0:
                 continue
+            if self.fx.mark_is_stale(state.spec.currency):
+                raise DataValidationError(
+                    f"Clôture du benchmark {state.spec.symbol} impossible : taux FX périmé."
+                )
             if state.last_close is None or state.last_fx_rate is None:
                 raise AssertionError("Clôture du benchmark sans prix.")
             fee_rate, _, slippage_rate = self._fee_rates(state)
@@ -459,6 +480,8 @@ class _BenchmarkEngine:
             state = next(iter(self.states.values()))
             while self.next_bar is not None and self.next_bar.timestamp <= market_slice.timestamp:
                 bar = self.next_bar
+                if self._owns_fx:
+                    self.fx.advance_to(bar.timestamp)
                 if not state.invested:
                     if self._invest(state, bar):
                         self.started = True
@@ -473,8 +496,11 @@ class _BenchmarkEngine:
                     self._invest(state, bar)
                 else:
                     state.last_close = bar.close
+        if self._owns_fx:
+            self.fx.advance_to(market_slice.timestamp)
         for state in self.states.values():
             if state.invested:
+                self.fx.warn_stale_mark(state.spec.currency)
                 mark_rate = self.fx.mark_rate(state.spec.currency)
                 if mark_rate is not None:
                     state.last_fx_rate = mark_rate
@@ -557,7 +583,11 @@ class PortfolioEngine:
         self.fx = (
             fx_converter
             if fx_converter is not None
-            else FxConverter(universe.portfolio.base_currency, universe.fx_rates)
+            else FxConverter(
+                universe.portfolio.base_currency,
+                universe.fx_rates,
+                max_age_days=universe.execution.fx_max_age_days,
+            )
         )
         self.legacy_execution = (
             not universe.portfolio.allow_short
@@ -1258,6 +1288,10 @@ class PortfolioEngine:
             state = self.states[symbol]
             if state.quantity == 0.0:
                 continue
+            if self.fx.mark_is_stale(state.spec.currency):
+                raise DataValidationError(
+                    f"Clôture de {symbol} impossible : taux FX périmé."
+                )
             mark_base = self._mark_base(state)
             if mark_base is None:
                 raise AssertionError(f"Clôture impossible sans prix pour {symbol}.")
@@ -1297,6 +1331,8 @@ class PortfolioEngine:
             if state.indicators is not None:
                 self.indicator_snapshots[symbol] = state.indicators.update(bar)
         for state in self.states.values():
+            if state.quantity != 0.0:
+                self.fx.warn_stale_mark(state.spec.currency)
             mark_rate = self.fx.mark_rate(state.spec.currency)
             if mark_rate is not None:
                 state.last_fx_rate = mark_rate
@@ -1441,6 +1477,7 @@ class PortfolioEngine:
         try:
             return self._run(slices)
         finally:
+            self.benchmark.close()
             if self._owns_fx:
                 self.fx.close()
 
@@ -1698,6 +1735,7 @@ def _execute_portfolio(
             universe.portfolio.base_currency,
             universe.fx_rates,
             stack,
+            max_age_days=universe.execution.fx_max_age_days,
         )
         engine = PortfolioEngine(
             universe,

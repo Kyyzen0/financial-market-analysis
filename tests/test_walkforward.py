@@ -186,6 +186,47 @@ class WalkForwardTests(unittest.TestCase):
         self.assertAlmostEqual(float(rows[-1]["nav"]), result.oos_final_nav)
         json.dumps(result.to_dict(), allow_nan=False)
 
+    def test_gapped_windows_omit_only_periodic_risk_ratios(self) -> None:
+        output = self.root / "oos.csv"
+        universe = load_universe(Path(__file__).parents[1] / "examples/walkforward.toml")
+        result = run_walk_forward(
+            replace(universe, walk_forward=replace(universe.walk_forward, step_bars=5)),
+            output_oos_equity_csv=output,
+        )
+        self.assertTrue(result.oos_aggregated)
+        self.assertEqual(len(result.folds), 2)
+        self.assertIsNone(result.oos_sharpe)
+        self.assertIsNone(result.oos_sortino)
+        self.assertIsNone(result.to_dict()["oos"]["sharpe"])
+        self.assertIsNone(result.to_dict()["oos"]["sortino"])
+        self.assertIsNotNone(result.oos_cagr)
+        self.assertIsNotNone(result.oos_calmar)
+        self.assertAlmostEqual(
+            result.oos_total_return,
+            result.oos_final_nav / result.oos_initial_cash - 1.0,
+        )
+        self.assertEqual(result.folds[1].oos_initial_cash, result.folds[0].oos_final_nav)
+        self.assertTrue(all(fold.oos_sharpe is not None for fold in result.folds))
+        with output.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(
+            [row["timestamp"][8:10] for row in rows],
+            ["05", "06", "07", "10", "11", "12"],
+        )
+        self.assertEqual(result.oos_bar_count, 6)
+
+    def test_contiguous_windows_and_single_fold_keep_risk_ratios(self) -> None:
+        universe = load_universe(Path(__file__).parents[1] / "examples/walkforward.toml")
+        for step, fold_count in ((3, 2), (6, 1)):
+            with self.subTest(step=step):
+                result = run_walk_forward(replace(
+                    universe, walk_forward=replace(universe.walk_forward, step_bars=step)
+                ))
+                self.assertEqual(len(result.folds), fold_count)
+                self.assertTrue(result.oos_aggregated)
+                self.assertIsNotNone(result.oos_sharpe)
+                self.assertIsNotNone(result.oos_sortino)
+
     def test_overlapping_windows_omit_aggregation(self) -> None:
         result = run_walk_forward(
             self.universe(settings(test_bars=2, step_bars=1), count=8)

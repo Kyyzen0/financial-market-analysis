@@ -5,9 +5,12 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal
+from warnings import warn
 
 from .data import DataValidationError, _read_bars
 from .models import FxPairSpec, PriceBar
+
+DEFAULT_FX_MAX_AGE_DAYS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +25,7 @@ class _FxState:
     stream: Iterator[PriceBar]
     next_bar: PriceBar | None
     last_close_rate: float | None = None
+    last_close_ts: datetime | None = None
     current_bar: PriceBar | None = None
 
 
@@ -80,7 +84,13 @@ class FxConverter:
         base_currency: str,
         pairs: Sequence[FxPairSpec],
         stack: ExitStack | None = None,
+        *,
+        max_age_days: int = DEFAULT_FX_MAX_AGE_DAYS,
     ) -> None:
+        if isinstance(max_age_days, bool) or not isinstance(max_age_days, int) or max_age_days < 0:
+            raise DataValidationError("fx_max_age_days doit être un entier positif ou nul.")
+        self.max_age_days = max_age_days
+        self._warned_stale: set[str] = set()
         self.base_currency = _normalized_currency(base_currency)
         self._resolutions = fx_resolution(self.base_currency, pairs)
         self._stack = stack if stack is not None else ExitStack()
@@ -136,6 +146,7 @@ class FxConverter:
             while state.next_bar is not None and state.next_bar.timestamp <= timestamp:
                 bar = state.next_bar
                 state.last_close_rate = bar.close
+                state.last_close_ts = bar.timestamp
                 if bar.timestamp == timestamp:
                     state.current_bar = bar
                 state.next_bar = next(state.stream, None)
@@ -156,9 +167,34 @@ class FxConverter:
         timestamp = _utc(ts)
         if state.current_bar is not None and state.current_bar.timestamp == timestamp:
             rate = state.current_bar.open
-        else:
+        elif state.last_close_ts is not None and self._fresh(state.last_close_ts, timestamp):
             rate = state.last_close_rate
+        else:
+            return None
         return self._rate(rate, state.resolution.operation)
+
+    def _fresh(self, quote_ts: datetime, timestamp: datetime) -> bool:
+        return 0 <= (timestamp - quote_ts).total_seconds() <= self.max_age_days * 86400
+
+    def mark_is_stale(self, currency: str) -> bool:
+        state = self._states.get(_normalized_currency(currency))
+        return (
+            state is not None
+            and state.last_close_ts is not None
+            and self._last_ts is not None
+            and not self._fresh(state.last_close_ts, self._last_ts)
+        )
+
+    def warn_stale_mark(self, currency: str) -> None:
+        normalized = _normalized_currency(currency)
+        if self.mark_is_stale(normalized) and normalized not in self._warned_stale:
+            self._warned_stale.add(normalized)
+            warn(
+                f"Taux FX périmé pour {normalized} : valorisation indicative "
+                f"au dernier taux connu (limite d’exécution : {self.max_age_days} jours).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def mark_rate(self, currency: str) -> float | None:
         normalized = _normalized_currency(currency)

@@ -209,6 +209,10 @@ def run_walk_forward(
     Seules les dates O(T) sont indexées. Chaque pli IS et OOS repart à plat et
     utilise close_on_end=True. Si step_bars < test_bars, les fenêtres OOS se
     chevauchent : aucune courbe ni métrique agrégée n'est artificiellement créée.
+    Entre des plis disjoints non contigus, le capital reste en cash sans
+    rendement et le CSV n'inclut aucune barre hors test. Le CAGR suit le
+    calendrier, mais Sharpe et Sortino agrégés sont omis faute d'un
+    échantillon de rendements périodiques continu.
     """
     settings = universe.walk_forward
     if settings is None:
@@ -234,6 +238,10 @@ def run_walk_forward(
         )
     ]
     windows = list(_windows(settings, len(timestamps)))
+    has_oos_gaps = any(
+        current.test_start > previous.test_end
+        for previous, current in zip(windows, windows[1:])
+    )
     initial_cash = universe.portfolio.initial_cash
     current_cash = initial_cash
     folds: list[WalkForwardFoldReport] = []
@@ -369,8 +377,8 @@ def run_walk_forward(
             oos_final_nav=metrics.final_nav,
             oos_total_return=metrics.total_return,
             oos_cagr=metrics.cagr,
-            oos_sharpe=metrics.sharpe,
-            oos_sortino=metrics.sortino,
+            oos_sharpe=metrics.sharpe if not has_oos_gaps else None,
+            oos_sortino=metrics.sortino if not has_oos_gaps else None,
             oos_max_drawdown=metrics.max_drawdown,
             oos_calmar=metrics.calmar,
             oos_total_fees=aggregator.total_fees,
