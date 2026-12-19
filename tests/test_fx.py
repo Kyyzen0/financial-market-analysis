@@ -48,6 +48,21 @@ class FxConverterTests(unittest.TestCase):
             self.assertEqual(converter.execution_rate("USD", day_slice(3, {}).timestamp), 1.0)
             self.assertEqual(converter.mark_rate("USD"), 1.0)
 
+    def test_execution_age_is_inclusive_and_recovers_on_a_new_quote(self) -> None:
+        path = self.root / "eurusd.csv"
+        write_price_csv(path, [(1, 1.10, 1.20), (8, 1.30, 1.40)])
+        with FxConverter("USD", [FxPairSpec("EUR", "USD", path)], max_age_days=2) as converter:
+            converter.advance_to(day_slice(3, {}).timestamp)
+            self.assertEqual(converter.execution_rate("EUR", day_slice(3, {}).timestamp), 1.20)
+            converter.advance_to(day_slice(4, {}).timestamp)
+            self.assertIsNone(converter.execution_rate("EUR", day_slice(4, {}).timestamp))
+            self.assertEqual(converter.mark_rate("EUR"), 1.20)
+            self.assertTrue(converter.mark_is_stale("EUR"))
+            converter.advance_to(day_slice(8, {}).timestamp)
+            self.assertEqual(converter.execution_rate("EUR", day_slice(8, {}).timestamp), 1.30)
+            self.assertIsNone(converter.execution_rate("EUR", day_slice(7, {}).timestamp))
+            self.assertFalse(converter.mark_is_stale("EUR"))
+
     def test_close_closes_handles_even_with_an_external_stack(self) -> None:
         path = self.root / "eurusd.csv"
         write_price_csv(path, [(1, 1.10, 1.20)])
@@ -186,6 +201,82 @@ class FxPortfolioTests(unittest.TestCase):
         self.assertEqual(drop.fills, ())
         self.assertEqual(drop.final_nav, drop.initial_cash)
 
+    def test_stale_rate_uses_the_existing_carry_or_drop_policy(self) -> None:
+        path = self.root / "eurusd.csv"
+        write_price_csv(path, [(1, 1.10, 1.20), (8, 1.30, 1.40)])
+        for policy in ("carry", "drop"):
+            with self.subTest(policy=policy):
+                result = run_portfolio(
+                    make_universe(
+                        currencies={"A": "EUR"},
+                        fx_rates=(FxPairSpec("EUR", "USD", path),),
+                        missing_policy=policy,
+                    ),
+                    strategy=SequenceStrategy({"A": 1.0}, None, None),
+                    slices=[day_slice(day, {"A": 100.0}) for day in (1, 7, 8)],
+                )
+                if policy == "carry":
+                    self.assertEqual(len(result.fills), 1)
+                    self.assertEqual(result.fills[0].timestamp.day, 8)
+                    self.assertAlmostEqual(result.fills[0].market_price, 130.0)
+                else:
+                    self.assertEqual(result.fills, ())
+
+    def test_stale_mark_warns_and_cannot_be_used_to_close(self) -> None:
+        path = self.root / "eurusd.csv"
+        write_price_csv(path, [(1, 1.0, 1.2)])
+        slices = [day_slice(day, {"A": 100.0}) for day in (1, 2, 8, 9)]
+        for close_on_end in (False, True):
+            with self.subTest(close_on_end=close_on_end), self.assertWarnsRegex(
+                RuntimeWarning, "valorisation indicative"
+            ):
+                universe = make_universe(
+                    currencies={"A": "EUR"},
+                    fx_rates=(FxPairSpec("EUR", "USD", path),),
+                    close_on_end=close_on_end,
+                )
+                if close_on_end:
+                    with self.assertRaisesRegex(DataValidationError, "Clôture de A impossible"):
+                        run_portfolio(universe, SequenceStrategy({"A": 1.0}), slices)
+                else:
+                    result = run_portfolio(universe, SequenceStrategy({"A": 1.0}), slices)
+                    self.assertEqual(len(result.fills), 1)
+                    self.assertAlmostEqual(result.final_nav, 1000.0)
+
+    def test_standalone_benchmark_uses_fx_at_its_own_open(self) -> None:
+        fx_path = self.root / "eurusd.csv"
+        write_price_csv(fx_path, [(1, 1.0, 1.0), (3, 1.5, 1.5), (4, 2.0, 2.0)])
+        bench_path = self.root / "bench.csv"
+        write_price_csv(bench_path, [(3, 100.0, 100.0)])
+        universe = make_universe(
+            benchmark=BenchmarkSettings("asset", "BENCH", bench_path, "EUR"),
+            fx_rates=(FxPairSpec("EUR", "USD", fx_path),),
+        )
+        result = run_portfolio(
+            universe, NoTradesStrategy(),
+            [day_slice(day, {"A": 100.0}) for day in (1, 4)],
+        )
+        assert result.benchmark is not None
+        self.assertAlmostEqual(result.benchmark.final_nav, 1000.0 * 2.0 / 1.5)
+
+    def test_standalone_benchmark_cannot_close_using_stale_fx(self) -> None:
+        fx_path = self.root / "eurusd.csv"
+        write_price_csv(fx_path, [(1, 1.0, 1.0)])
+        bench_path = self.root / "bench.csv"
+        write_price_csv(bench_path, [(1, 100.0, 100.0), (9, 100.0, 100.0)])
+        universe = make_universe(
+            benchmark=BenchmarkSettings("asset", "BENCH", bench_path, "EUR"),
+            fx_rates=(FxPairSpec("EUR", "USD", fx_path),),
+            close_on_end=True,
+        )
+        with self.assertWarns(RuntimeWarning), self.assertRaisesRegex(
+            DataValidationError, "Clôture du benchmark BENCH impossible"
+        ):
+            run_portfolio(
+                universe, NoTradesStrategy(),
+                [day_slice(day, {"A": 100.0}) for day in (1, 9)],
+            )
+
     def test_foreign_benchmarks_use_the_same_fx_converter(self) -> None:
         fx_path = self.root / "eurusd.csv"
         write_price_csv(fx_path, [(1, 1.20, 1.30), (2, 1.35, 1.40)])
@@ -239,6 +330,7 @@ margin_rate_annual = 0.02
 
 [execution]
 fx_fee_bps = 2.0
+fx_max_age_days = 0
 
 [risk]
 max_gross_exposure = 1.5
@@ -275,6 +367,7 @@ lookback = [1, 2]
             self.assertEqual(universe.benchmark.currency, "EUR")
             self.assertEqual(universe.fx_rates[0].base, "EUR")
             self.assertEqual(universe.execution.fx_fee_bps, 2.0)
+            self.assertEqual(universe.execution.fx_max_age_days, 0)
             self.assertEqual(universe.portfolio.borrow_rate_annual, 0.05)
             self.assertEqual(universe.portfolio.margin_rate_annual, 0.02)
             self.assertEqual(universe.risk.max_gross_exposure, 1.5)

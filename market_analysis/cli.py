@@ -276,6 +276,11 @@ def _print_walk_forward_summary(result: WalkForwardResult) -> None:
         print(f"MaxDD OOS : {_format(max_drawdown, ' %')}")
         print(f"Calmar OOS : {_format(result.oos_calmar)}")
         print(f"Frais OOS : {_format(result.oos_total_fees)}")
+        if result.step_bars > result.test_bars and len(result.folds) > 1:
+            print(
+                "Sharpe et Sortino agrégés non calculés : les fenêtres OOS "
+                "sont discontinues. Le capital reste en cash entre les fenêtres."
+            )
     else:
         print(
             "Agrégation OOS omise : step_bars < test_bars, "

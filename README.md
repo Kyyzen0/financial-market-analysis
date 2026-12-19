@@ -155,6 +155,7 @@ margin_rate_annual = 0.02
 
 [execution]
 fx_fee_bps = 2.0
+fx_max_age_days = 4           # jours écoulés, borne incluse
 
 [risk]
 max_weight = 0.60
@@ -182,7 +183,7 @@ path = "data/eurusd.csv"
 
 Une paire `base/quote` signifie `1 base = rate quote`. Ainsi `EUR/USD` multiplie un montant EUR par le taux pour obtenir des USD ; `USD/EUR` utilise `1 / rate`. Seules les paires à un saut vers `base_currency` sont acceptées. Une devise étrangère sans paire directe ou inverse est refusée.
 
-Le règlement est immédiat en devise de base : il n’existe pas de poches de cash multidevises. Les prix, notionnels et frais des `Fill` sont également exprimés en devise de base ; `last_close_local` conserve le prix local et `last_fx_rate` le taux de marking. À l’exécution, le taux est l’`open` FX du jour, puis le dernier `close` connu si la date est absente. Le marking utilise le dernier `close`. Tant qu’aucun taux n’existe, l’ordre étranger est reporté (`carry`) ou annulé (`drop`) ; aucun taux `1.0` n’est inventé.
+Le règlement est immédiat en devise de base : il n’existe pas de poches de cash multidevises. Les prix, notionnels et frais des `Fill` sont également exprimés en devise de base ; `last_close_local` conserve le prix local et `last_fx_rate` le taux de marking. À l’exécution, le moteur utilise l’`open` FX de la barre horodatée à l’identique, à défaut le dernier `close` antérieur s’il est encore frais. `[execution] fx_max_age_days` fixe l’âge maximal en jours écoulés (4 par défaut, borne incluse ; 0 exige le même horodatage). Si aucun taux n’est utilisable, l’ordre étranger est reporté (`carry`) ou annulé (`drop`). La valorisation indicative d’une position ouverte conserve le dernier `close` connu et avertit lorsqu’il devient périmé. Une liquidation de fin de test (`close_on_end`) échoue explicitement si elle exige un taux périmé : elle ne transforme pas cette valorisation indicative en exécution.
 
 Les ventes short créditent le produit net en devise de base. Les rachats sont des `buy`. Un flip long ↔ short produit une clôture exacte puis une ouverture distincte. Toutes les jambes réductrices précèdent les jambes augmentant le risque. `close_on_end` vend les longs et rachète les shorts avec le slippage défavorable.
 
@@ -216,7 +217,11 @@ top_k = [1]
 
 Les intervalles sont semi-ouverts `[train_start, train_end)` et `[test_start, test_end)`. La grille est un produit cartésien déterministe à clés triées ; les égalités sont départagées par une clé canonique des paramètres. `information_ratio` exige un benchmark.
 
-Chaque candidat IS et chaque pli OOS repart à plat avec `close_on_end=True` et `retain_fills=False`. Les flux sont relus avec `itertools.islice` ; seules les dates sont indexées, pas les historiques de prix. Si `step_bars >= test_bars`, le capital OOS est reporté et les métriques/CSV sont concaténés. Sinon, les agrégats sont `None` pour éviter de dupliquer les rendements des fenêtres chevauchantes.
+Chaque candidat IS et chaque pli OOS repart à plat avec `close_on_end=True` et `retain_fills=False`. Les flux sont relus avec `itertools.islice` ; seules les dates sont indexées, pas les historiques de prix. Trois cas sont distingués :
+
+- `step_bars == test_bars` : les plis de test sont contigus, le capital est reporté et les métriques agrégées sont disponibles.
+- `step_bars > test_bars` : si plusieurs plis laissent un trou dans le calendrier testé, le capital reste en cash sans rendement entre eux. Le CSV n’invente pas de lignes pour ces barres. La NAV, le rendement cumulé et le CAGR calendaire restent disponibles, mais les ratios de Sharpe et de Sortino agrégés sont `null` : leur annualisation suppose un pas régulier. Les ratios par pli restent inchangés.
+- `step_bars < test_bars` : les fenêtres se chevauchent ; il n’y a ni agrégat ni CSV d’équité concaténé, pour ne pas compter deux fois les mêmes rendements.
 
 ## Streaming et métriques
 
