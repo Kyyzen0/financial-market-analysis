@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from . import __version__
+from .backtest import BacktestConfig, BacktestEngine, BacktestResult
+from .data import read_bars
+from .indicators import IndicatorConfig
+
+
+def _indicator_config(args: argparse.Namespace) -> IndicatorConfig:
+    return IndicatorConfig(
+        fast_period=args.fast,
+        slow_period=args.slow,
+        rsi_period=args.rsi,
+        atr_period=args.atr,
+        bollinger_period=args.bollinger,
+        bollinger_std=args.bollinger_std,
+        macd_fast_period=args.macd_fast,
+        macd_slow_period=args.macd_slow,
+        macd_signal_period=args.macd_signal,
+    )
+
+
+def _backtest_config(args: argparse.Namespace) -> BacktestConfig:
+    return BacktestConfig(
+        initial_cash=args.initial_cash,
+        fee_bps=args.fee_bps,
+        slippage_bps=args.slippage_bps,
+        periods_per_year=args.periods_per_year,
+        rsi_threshold=None if args.no_rsi_filter else args.rsi_threshold,
+    )
+
+
+def _format(value: float | None, suffix: str = "") -> str:
+    return "N/A" if value is None else f"{value:.2f}{suffix}"
+
+
+def _print_summary(result: BacktestResult) -> None:
+    latest = result.latest_indicators
+    print("Analyse de marché")
+    print(f"Période : {result.start.isoformat()} → {result.end.isoformat()}")
+    print(f"Barres analysées : {result.bar_count}")
+    print(f"Dernier cours : {latest.close:.2f}")
+    print(
+        "SMA rapide / lente : "
+        f"{_format(latest.sma_fast)} / {_format(latest.sma_slow)}"
+    )
+    print(f"RSI : {_format(latest.rsi)}")
+    print(f"ATR : {_format(latest.atr)}")
+    if latest.macd:
+        print(
+            "MACD ligne / signal : "
+            f"{_format(latest.macd.line)} / {_format(latest.macd.signal)}"
+        )
+    if latest.bollinger:
+        print(
+            "Bandes de Bollinger haute / basse : "
+            f"{latest.bollinger.upper:.2f} / {latest.bollinger.lower:.2f}"
+        )
+    print("Performance")
+    print(f"Valeur finale : {result.final_value:.2f}")
+    print(f"Rendement total : {_format(result.total_return_pct, ' %')}")
+    print(f"Rendement annualisé : {_format(result.cagr_pct, ' %')}")
+    print(f"Ratio de Sharpe : {_format(result.sharpe_ratio)}")
+    print(f"Ratio de Sortino : {_format(result.sortino_ratio)}")
+    print(f"Volatilité annualisée : {_format(result.annualized_volatility_pct, ' %')}")
+    print(f"Drawdown maximal : {_format(result.max_drawdown_pct, ' %')}")
+    print(f"Exposition : {_format(result.exposure_pct, ' %')}")
+    print(f"Trades clôturés : {len(result.trades)}")
+    print(f"Trades gagnants : {_format(result.win_rate_pct, ' %')}")
+    print(f"Position ouverte : {'oui' if result.open_position else 'non'}")
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    result = BacktestEngine(
+        config=_backtest_config(args),
+        indicator_config=_indicator_config(args),
+    ).run(read_bars(args.csv))
+
+    serialized = json.dumps(
+        result.to_dict(),
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    )
+    if args.output:
+        args.output.write_text(serialized + "\n", encoding="utf-8")
+    if args.json:
+        print(serialized)
+    else:
+        _print_summary(result)
+        if args.output:
+            print(f"Rapport JSON : {args.output}")
+    return 0
+
+
+def _validate(args: argparse.Namespace) -> int:
+    count = 0
+    first = None
+    last = None
+    for bar in read_bars(args.csv):
+        if first is None:
+            first = bar.timestamp
+        last = bar.timestamp
+        count += 1
+    print(f"OK : {count} barres valides, du {first.isoformat()} au {last.isoformat()}.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="market-analysis",
+        description="Analyse technique et backtesting de données OHLCV.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    validate = subparsers.add_parser("validate", help="Valider un fichier OHLCV CSV.")
+    validate.add_argument("csv", type=Path)
+    validate.set_defaults(handler=_validate)
+
+    analyze = subparsers.add_parser("analyze", help="Analyser et backtester un CSV.")
+    analyze.add_argument("csv", type=Path)
+    analyze.add_argument("--fast", type=int, default=20, help="Période de la SMA rapide.")
+    analyze.add_argument("--slow", type=int, default=50, help="Période de la SMA lente.")
+    analyze.add_argument("--rsi", type=int, default=14, help="Période du RSI.")
+    analyze.add_argument("--atr", type=int, default=14, help="Période de l’ATR.")
+    analyze.add_argument("--bollinger", type=int, default=20, help="Période des bandes de Bollinger.")
+    analyze.add_argument("--bollinger-std", type=float, default=2.0)
+    analyze.add_argument("--macd-fast", type=int, default=12)
+    analyze.add_argument("--macd-slow", type=int, default=26)
+    analyze.add_argument("--macd-signal", type=int, default=9)
+    analyze.add_argument("--initial-cash", type=float, default=100_000.0)
+    analyze.add_argument("--fee-bps", type=float, default=5.0, help="Frais en points de base.")
+    analyze.add_argument("--slippage-bps", type=float, default=1.0, help="Slippage en points de base.")
+    analyze.add_argument("--periods-per-year", type=int, default=252)
+    analyze.add_argument("--rsi-threshold", type=float, default=50.0)
+    analyze.add_argument("--no-rsi-filter", action="store_true")
+    analyze.add_argument("--output", type=Path, help="Écrire le rapport JSON complet.")
+    analyze.add_argument("--json", action="store_true", help="Afficher le JSON au lieu du résumé.")
+    analyze.set_defaults(handler=_analyze)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except (OSError, ValueError, OverflowError) as exc:
+        print(f"Erreur : {exc}", file=sys.stderr)
+        return 2
