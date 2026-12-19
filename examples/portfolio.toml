@@ -1,4 +1,4 @@
-# Exemple entièrement synthétique pour le Lot 1.
+# Exemple entièrement synthétique pour les Lots 1 et 2.
 [portfolio]
 base_currency = "USD"
 initial_cash = 100000.0
@@ -21,9 +21,9 @@ rebalance_schedule = "monthly"
 rebalance_threshold = 0.02
 
 [strategy]
-name = "inverse_volatility"
-lookback = 20
-min_periods = 2
+name = "equal_weight"
+active_only = false
+# Les stratégies avancées arriveront au Lot 3.
 
 # Actif synthétique A : absence du 2024-01-03.
 [[assets]]
