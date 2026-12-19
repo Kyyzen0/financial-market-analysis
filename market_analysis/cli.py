@@ -10,6 +10,9 @@ from . import __version__
 from .backtest import BacktestConfig, BacktestEngine, BacktestResult
 from .data import read_bars
 from .indicators import IndicatorConfig
+from .models import PortfolioResult
+from .portfolio import run_portfolio
+from .universe import load_universe
 
 
 def _indicator_config(args: argparse.Namespace) -> IndicatorConfig:
@@ -99,6 +102,51 @@ def _analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_portfolio_summary(result: PortfolioResult) -> None:
+    print("Portfolio multi-actifs")
+    print(f"NAV initiale : {result.initial_cash:.2f}")
+    print(f"NAV finale : {result.final_nav:.2f}")
+    print(f"Cash final : {result.final_cash:.2f}")
+    print(f"Rendement total : {_format(result.total_return_pct, ' %')}")
+    print(f"Rendement annualisé : {_format(result.cagr_pct, ' %')}")
+    print(f"Volatilité annualisée : {_format(result.annualized_volatility_pct, ' %')}")
+    print(f"Ratio de Sharpe : {_format(result.sharpe_ratio)}")
+    print(f"Ratio de Sortino : {_format(result.sortino_ratio)}")
+    print(f"Drawdown maximal : {_format(result.max_drawdown_pct, ' %')}")
+    print(f"Frais totaux : {result.total_fees:.2f}")
+    print(f"Slippage total : {result.total_slippage_cost:.2f}")
+    print(f"Turnover two-way : {_format(result.turnover * 100.0, ' %')}")
+    print(f"Exécutions : {result.fills_count}")
+    print("Actifs")
+    print("Symbole | Quantité | Valeur | PnL réalisé | PnL latent | Frais")
+    for asset in result.assets:
+        print(
+            f"{asset.symbol} | {asset.final_quantity:.8g} | "
+            f"{asset.market_value:.2f} | {asset.realized_pnl:.2f} | "
+            f"{asset.unrealized_pnl:.2f} | {asset.total_fees:.2f}"
+        )
+
+
+def _portfolio(args: argparse.Namespace) -> int:
+    universe = load_universe(args.manifest)
+    result = run_portfolio(universe)
+    serialized = json.dumps(
+        result.to_dict(),
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    )
+    if args.output:
+        args.output.write_text(serialized + "\n", encoding="utf-8")
+    if args.json:
+        print(serialized)
+    else:
+        _print_portfolio_summary(result)
+        if args.output:
+            print(f"Rapport JSON : {args.output}")
+    return 0
+
+
 def _validate(args: argparse.Namespace) -> int:
     count = 0
     first = None
@@ -144,6 +192,15 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--output", type=Path, help="Écrire le rapport JSON complet.")
     analyze.add_argument("--json", action="store_true", help="Afficher le JSON au lieu du résumé.")
     analyze.set_defaults(handler=_analyze)
+
+    portfolio = subparsers.add_parser(
+        "portfolio",
+        help="Exécuter un portefeuille multi-actifs depuis un manifeste TOML.",
+    )
+    portfolio.add_argument("manifest", type=Path)
+    portfolio.add_argument("--output", type=Path, help="Écrire le rapport JSON complet.")
+    portfolio.add_argument("--json", action="store_true", help="Afficher le JSON au lieu du résumé.")
+    portfolio.set_defaults(handler=_portfolio)
     return parser
 
 
