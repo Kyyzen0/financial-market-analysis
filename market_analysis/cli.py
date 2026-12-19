@@ -113,23 +113,65 @@ def _print_portfolio_summary(result: PortfolioResult) -> None:
     print(f"Ratio de Sharpe : {_format(result.sharpe_ratio)}")
     print(f"Ratio de Sortino : {_format(result.sortino_ratio)}")
     print(f"Drawdown maximal : {_format(result.max_drawdown_pct, ' %')}")
+    print(f"Calmar : {_format(result.calmar)}")
     print(f"Frais totaux : {result.total_fees:.2f}")
     print(f"Slippage total : {result.total_slippage_cost:.2f}")
     print(f"Turnover two-way : {_format(result.turnover * 100.0, ' %')}")
+    print(f"Turnover annualisé : {_format(result.annualized_turnover * 100.0, ' %')}")
+    print(f"Profit Factor : {_format(result.profit_factor)}")
+    win_rate = result.win_rate * 100.0 if result.win_rate is not None else None
+    print(f"Win Rate (sorties) : {_format(win_rate, ' %')}")
+    print(f"Max Pertes Consécutives : {result.max_consecutive_losses}")
     print(f"Exécutions : {result.fills_count}")
     print("Actifs")
-    print("Symbole | Quantité | Valeur | PnL réalisé | PnL latent | Frais")
+    print(
+        "Symbole | Quantité | Valeur | PnL réalisé | PnL latent | "
+        "PnL total | Contribution | Frais"
+    )
     for asset in result.assets:
         print(
             f"{asset.symbol} | {asset.final_quantity:.8g} | "
             f"{asset.market_value:.2f} | {asset.realized_pnl:.2f} | "
-            f"{asset.unrealized_pnl:.2f} | {asset.total_fees:.2f}"
+            f"{asset.unrealized_pnl:.2f} | {asset.total_pnl:.2f} | "
+            f"{_format(asset.pnl_contribution_pct * 100.0, ' %')} | "
+            f"{asset.total_fees:.2f}"
         )
+    if result.benchmark is not None:
+        benchmark = result.benchmark
+        print(f"Benchmark ({benchmark.mode})")
+        benchmark_return = benchmark.total_return * 100.0
+        print(f"Rendement benchmark : {_format(benchmark_return, ' %')}")
+        excess_return = (
+            benchmark.excess_total_return * 100.0
+            if benchmark.excess_total_return is not None
+            else None
+        )
+        print(f"Excès de rendement : {_format(excess_return, ' %')}")
+        print(f"Tracking error : {_format(benchmark.tracking_error)}")
+        print(f"Information ratio : {_format(benchmark.information_ratio)}")
+        print(f"Beta : {_format(benchmark.beta)}")
+    if 2 <= len(result.assets) <= 8:
+        symbols = [asset.symbol for asset in result.assets]
+        print("Matrice de corrélation")
+        print("Symbole | " + " | ".join(symbols))
+        for left in symbols:
+            values = [
+                _format(result.correlation_matrix.get(left, {}).get(right))
+                for right in symbols
+            ]
+            print(f"{left} | " + " | ".join(values))
+    else:
+        print("Matrice de corrélation disponible via --json / --output.")
 
 
 def _portfolio(args: argparse.Namespace) -> int:
     universe = load_universe(args.manifest)
-    result = run_portfolio(universe)
+    result = run_portfolio(
+        universe,
+        equity_csv_path=args.equity_csv,
+        trades_csv_path=args.trades_csv,
+        retain_fills=not args.no_fills,
+    )
     serialized = json.dumps(
         result.to_dict(),
         ensure_ascii=False,
@@ -144,6 +186,10 @@ def _portfolio(args: argparse.Namespace) -> int:
         _print_portfolio_summary(result)
         if args.output:
             print(f"Rapport JSON : {args.output}")
+        if args.equity_csv:
+            print(f"Export équité CSV : {args.equity_csv}")
+        if args.trades_csv:
+            print(f"Export exécutions CSV : {args.trades_csv}")
     return 0
 
 
@@ -200,6 +246,13 @@ def build_parser() -> argparse.ArgumentParser:
     portfolio.add_argument("manifest", type=Path)
     portfolio.add_argument("--output", type=Path, help="Écrire le rapport JSON complet.")
     portfolio.add_argument("--json", action="store_true", help="Afficher le JSON au lieu du résumé.")
+    portfolio.add_argument("--equity-csv", type=Path, help="Exporter la courbe d’équité en streaming.")
+    portfolio.add_argument("--trades-csv", type=Path, help="Exporter chaque exécution en streaming.")
+    portfolio.add_argument(
+        "--no-fills",
+        action="store_true",
+        help="Ne pas conserver les exécutions dans le rapport JSON.",
+    )
     portfolio.set_defaults(handler=_portfolio)
     return parser
 

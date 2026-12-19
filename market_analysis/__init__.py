@@ -10,6 +10,7 @@ from .indicators import IndicatorConfig, IndicatorSnapshot, IndicatorSuite
 from .models import (
     AssetReport,
     AssetSpec,
+    BenchmarkReport,
     Fill,
     MarketSlice,
     PortfolioResult,
@@ -47,6 +48,7 @@ __all__ = [
     "BacktestConfig",
     "BacktestEngine",
     "BacktestResult",
+    "BenchmarkReport",
     "BenchmarkSettings",
     "DataValidationError",
     "ExecutionSettings",
