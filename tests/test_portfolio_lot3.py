@@ -34,6 +34,10 @@ EQUITY_HEADER = [
     "benchmark_nav",
     "benchmark_return",
     "benchmark_drawdown",
+    "net_exposure",
+    "cumulative_borrow_fees",
+    "cumulative_margin_interest",
+    "cumulative_fx_fees",
 ]
 TRADES_HEADER = [
     "timestamp",

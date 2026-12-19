@@ -1,0 +1,53 @@
+# Exemple synthétique rolling : chaque pli IS/OOS est exécuté à plat.
+[portfolio]
+base_currency = "USD"
+initial_cash = 10000.0
+periods_per_year = 252
+risk_free_rate = 0.0
+calendar_mode = "union"
+allow_short = false
+allow_fractional = true
+missing_order_policy = "carry"
+close_on_end = false
+
+[execution]
+default_fee_bps = 1.0
+default_slippage_bps = 1.0
+cash_buffer = 0.0
+fx_fee_bps = 0.0
+
+[risk]
+max_weight = 1.0
+max_gross_exposure = 1.0
+rebalance_schedule = "every_bar"
+rebalance_threshold = 0.0
+
+[strategy]
+name = "cross_sectional_momentum"
+lookback = 1
+top_k = 1
+positive_only = true
+weighting = "equal"
+
+[[assets]]
+symbol = "ASSET_A"
+path = "data/walkforward_asset_a.csv"
+currency = "USD"
+
+[[assets]]
+symbol = "ASSET_B"
+path = "data/walkforward_asset_b.csv"
+currency = "USD"
+
+[walk_forward]
+mode = "rolling"
+train_bars = 4
+test_bars = 3
+step_bars = 3
+embargo_bars = 0
+objective = "total_return"
+min_fills = 1
+
+[walk_forward.param_grid]
+lookback = [1, 2]
+top_k = [1]

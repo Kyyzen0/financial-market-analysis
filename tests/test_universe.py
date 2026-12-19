@@ -229,7 +229,7 @@ class UniverseTests(unittest.TestCase):
             "[[assets]]",
             "ASSET_A",
             "currency",
-            "devise unique",
+            "paire FX",
         )
         self.assert_invalid(
             self.manifest(
@@ -243,7 +243,7 @@ class UniverseTests(unittest.TestCase):
             "[benchmark]",
             "BENCH",
             "currency",
-            "devise unique",
+            "paire FX",
         )
 
     def test_rejects_missing_or_empty_assets(self) -> None:

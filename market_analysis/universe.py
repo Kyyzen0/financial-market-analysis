@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from .data import DataValidationError
-from .models import AssetSpec
+from .fx import fx_resolution
+from .models import AssetSpec, FxPairSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +22,8 @@ class PortfolioSettings:
     allow_fractional: bool = True
     missing_order_policy: Literal["drop", "carry"] = "carry"
     close_on_end: bool = False
+    borrow_rate_annual: float = 0.0
+    margin_rate_annual: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class ExecutionSettings:
     default_fee_bps: float = 5.0
     default_slippage_bps: float = 1.0
     cash_buffer: float = 0.01
+    fx_fee_bps: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +39,8 @@ class RiskSettings:
     max_weight: float = 0.40
     rebalance_schedule: Literal["every_bar", "weekly", "monthly"] = "monthly"
     rebalance_threshold: float = 0.02
+    max_gross_exposure: float = 1.0
+    max_net_exposure: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +58,25 @@ class BenchmarkSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class WalkForwardSettings:
+    mode: Literal["rolling", "expanding"] = "rolling"
+    train_bars: int = 2
+    test_bars: int = 1
+    step_bars: int = 1
+    embargo_bars: int = 0
+    objective: Literal[
+        "sharpe",
+        "sortino",
+        "calmar",
+        "total_return",
+        "cagr",
+        "information_ratio",
+    ] = "sharpe"
+    min_fills: int = 1
+    param_grid: dict[str, list[Any]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
 class UniverseSpec:
     portfolio: PortfolioSettings
     execution: ExecutionSettings
@@ -59,6 +84,8 @@ class UniverseSpec:
     strategy: StrategySettings | None
     assets: tuple[AssetSpec, ...]
     benchmark: BenchmarkSettings
+    fx_rates: tuple[FxPairSpec, ...] = ()
+    walk_forward: WalkForwardSettings | None = None
 
     def effective_fee_bps(self, asset: AssetSpec) -> float:
         if asset.fee_bps is not None:
@@ -77,8 +104,8 @@ _MISSING = object()
 def _location(section: str, key: str, symbol: str | None) -> str:
     if section == "racine":
         label = "Section racine"
-    elif section == "assets":
-        label = "[[assets]]"
+    elif section in {"assets", "fx_rates"}:
+        label = f"[[{section}]]"
     else:
         label = f"[{section}]"
     if symbol is not None:
@@ -236,6 +263,8 @@ def _parse_portfolio(root: dict[str, Any]) -> PortfolioSettings:
             "allow_fractional",
             "missing_order_policy",
             "close_on_end",
+            "borrow_rate_annual",
+            "margin_rate_annual",
         },
     )
 
@@ -253,6 +282,20 @@ def _parse_portfolio(root: dict[str, Any]) -> PortfolioSettings:
     )
     if periods_per_year <= 0:
         _error("portfolio", "periods_per_year", "doit être strictement supérieur à 0.")
+    borrow_rate = _number(
+        "portfolio",
+        "borrow_rate_annual",
+        _value("portfolio", section, "borrow_rate_annual", 0.0),
+    )
+    margin_rate = _number(
+        "portfolio",
+        "margin_rate_annual",
+        _value("portfolio", section, "margin_rate_annual", 0.0),
+    )
+    if borrow_rate < 0.0:
+        _error("portfolio", "borrow_rate_annual", "doit être positif ou nul.")
+    if margin_rate < 0.0:
+        _error("portfolio", "margin_rate_annual", "doit être positif ou nul.")
 
     return PortfolioSettings(
         base_currency=_string(
@@ -295,6 +338,8 @@ def _parse_portfolio(root: dict[str, Any]) -> PortfolioSettings:
             "close_on_end",
             _value("portfolio", section, "close_on_end", False),
         ),
+        borrow_rate_annual=borrow_rate,
+        margin_rate_annual=margin_rate,
     )
 
 
@@ -303,7 +348,7 @@ def _parse_execution(root: dict[str, Any]) -> ExecutionSettings:
     _reject_unknown(
         "execution",
         section,
-        {"default_fee_bps", "default_slippage_bps", "cash_buffer"},
+        {"default_fee_bps", "default_slippage_bps", "cash_buffer", "fx_fee_bps"},
     )
     default_fee_bps = _number(
         "execution",
@@ -326,15 +371,33 @@ def _parse_execution(root: dict[str, Any]) -> ExecutionSettings:
     )
     if not 0.0 <= cash_buffer < 1.0:
         _error("execution", "cash_buffer", "doit être dans [0, 1).")
-    return ExecutionSettings(default_fee_bps, default_slippage_bps, cash_buffer)
+    fx_fee_bps = _number(
+        "execution",
+        "fx_fee_bps",
+        _value("execution", section, "fx_fee_bps", 0.0),
+    )
+    if fx_fee_bps < 0.0:
+        _error("execution", "fx_fee_bps", "doit être positif ou nul.")
+    return ExecutionSettings(
+        default_fee_bps,
+        default_slippage_bps,
+        cash_buffer,
+        fx_fee_bps,
+    )
 
 
-def _parse_risk(root: dict[str, Any]) -> RiskSettings:
+def _parse_risk(root: dict[str, Any], allow_short: bool) -> RiskSettings:
     section = _section(root, "risk")
     _reject_unknown(
         "risk",
         section,
-        {"max_weight", "rebalance_schedule", "rebalance_threshold"},
+        {
+            "max_weight",
+            "rebalance_schedule",
+            "rebalance_threshold",
+            "max_gross_exposure",
+            "max_net_exposure",
+        },
     )
     max_weight = _number(
         "risk",
@@ -350,6 +413,31 @@ def _parse_risk(root: dict[str, Any]) -> RiskSettings:
     )
     if not 0.0 <= rebalance_threshold < 1.0:
         _error("risk", "rebalance_threshold", "doit être dans [0, 1).")
+    max_gross_exposure = _number(
+        "risk",
+        "max_gross_exposure",
+        _value("risk", section, "max_gross_exposure", 1.0),
+    )
+    if max_gross_exposure <= 0.0:
+        _error("risk", "max_gross_exposure", "doit être strictement positif.")
+    if not allow_short and max_gross_exposure > 1.0:
+        _error(
+            "risk",
+            "max_gross_exposure",
+            "ne peut pas dépasser 1.0 lorsque allow_short=false.",
+        )
+    raw_max_net = _value("risk", section, "max_net_exposure", None)
+    max_net_exposure: float | None = None
+    if raw_max_net is not None:
+        max_net_exposure = _number("risk", "max_net_exposure", raw_max_net)
+        if max_net_exposure < 0.0:
+            _error("risk", "max_net_exposure", "doit être positif ou nul.")
+        if not allow_short and max_net_exposure > max_gross_exposure:
+            _error(
+                "risk",
+                "max_net_exposure",
+                "doit être <= max_gross_exposure lorsque allow_short=false.",
+            )
     return RiskSettings(
         max_weight=max_weight,
         rebalance_schedule=_enum(
@@ -359,6 +447,8 @@ def _parse_risk(root: dict[str, Any]) -> RiskSettings:
             {"every_bar", "weekly", "monthly"},
         ),
         rebalance_threshold=rebalance_threshold,
+        max_gross_exposure=max_gross_exposure,
+        max_net_exposure=max_net_exposure,
     )
 
 
@@ -391,11 +481,74 @@ def _parse_strategy(root: dict[str, Any]) -> StrategySettings | None:
     return StrategySettings(name=name, params=params)
 
 
+def _parse_fx_rates(
+    root: dict[str, Any],
+    base_currency: str,
+    base_directory: Path,
+) -> tuple[FxPairSpec, ...]:
+    if "fx_rates" not in root:
+        return ()
+    values = root["fx_rates"]
+    if not isinstance(values, list):
+        _error("fx_rates", "", "doit être une liste de tables TOML.")
+    pairs: list[FxPairSpec] = []
+    for index, value in enumerate(values):
+        if not isinstance(value, dict):
+            _error("fx_rates", str(index), "doit être une table TOML.")
+        _reject_unknown("fx_rates", value, {"base", "quote", "path"})
+        base = _string(
+            "fx_rates",
+            "base",
+            _value("fx_rates", value, "base"),
+            uppercase=True,
+        )
+        quote = _string(
+            "fx_rates",
+            "quote",
+            _value("fx_rates", value, "quote"),
+            uppercase=True,
+        )
+        if base == quote:
+            _error("fx_rates", "quote", "doit être différent de base.")
+        pair = FxPairSpec(
+            base=base,
+            quote=quote,
+            path=_resolve_file(
+                "fx_rates",
+                "path",
+                _value("fx_rates", value, "path"),
+                base_directory,
+            ),
+        )
+        pairs.append(pair)
+    result = tuple(pairs)
+    fx_resolution(base_currency, result)
+    return result
+
+
+def _validate_currency(
+    currency: str,
+    base_currency: str,
+    fx_currencies: set[str],
+    section: str,
+    symbol: str,
+) -> None:
+    if currency != base_currency and currency not in fx_currencies:
+        _error(
+            section,
+            "currency",
+            f"devise '{currency}' sans paire FX directe/inverse vers "
+            f"'{base_currency}' dans [[fx_rates]].",
+            symbol,
+        )
+
+
 def _parse_asset(
     value: Any,
     index: int,
     base_currency: str,
     base_directory: Path,
+    fx_currencies: set[str],
 ) -> AssetSpec:
     if not isinstance(value, dict):
         _error("assets", str(index), "doit être une table TOML.")
@@ -425,13 +578,13 @@ def _parse_asset(
         symbol,
         uppercase=True,
     )
-    if currency != base_currency:
-        _error(
-            "assets",
-            "currency",
-            f"la v1 impose une devise unique ; base_currency='{base_currency}'.",
-            symbol,
-        )
+    _validate_currency(
+        currency,
+        base_currency,
+        fx_currencies,
+        "assets",
+        symbol,
+    )
 
     fee_bps: float | None = None
     if "fee_bps" in value:
@@ -455,6 +608,7 @@ def _parse_assets(
     root: dict[str, Any],
     base_currency: str,
     base_directory: Path,
+    fx_currencies: set[str],
 ) -> tuple[AssetSpec, ...]:
     if "assets" not in root:
         _error("assets", "", "une liste non vide est obligatoire.")
@@ -465,7 +619,13 @@ def _parse_assets(
     assets: list[AssetSpec] = []
     seen: set[str] = set()
     for index, value in enumerate(values):
-        asset = _parse_asset(value, index, base_currency, base_directory)
+        asset = _parse_asset(
+            value,
+            index,
+            base_currency,
+            base_directory,
+            fx_currencies,
+        )
         if asset.symbol in seen:
             _error("assets", "symbol", "symbole dupliqué.", asset.symbol)
         seen.add(asset.symbol)
@@ -477,6 +637,7 @@ def _parse_benchmark(
     root: dict[str, Any],
     base_currency: str,
     base_directory: Path,
+    fx_currencies: set[str],
 ) -> BenchmarkSettings:
     if "benchmark" not in root:
         return BenchmarkSettings()
@@ -514,14 +675,146 @@ def _parse_benchmark(
         symbol,
         uppercase=True,
     )
-    if currency != base_currency:
-        _error(
-            "benchmark",
-            "currency",
-            f"la v1 impose une devise unique ; base_currency='{base_currency}'.",
-            symbol,
-        )
+    _validate_currency(
+        currency,
+        base_currency,
+        fx_currencies,
+        "benchmark",
+        symbol,
+    )
     return BenchmarkSettings(mode=mode, symbol=symbol, path=path, currency=currency)
+
+
+def _parse_param_grid(value: Any) -> dict[str, list[Any]]:
+    if not isinstance(value, dict) or not value:
+        _error("walk_forward", "param_grid", "doit être une table non vide.")
+    grid: dict[str, list[Any]] = {}
+    for key, values in value.items():
+        if not key.strip():
+            _error("walk_forward", "param_grid", "les clés doivent être non vides.")
+        if not isinstance(values, list) or not values:
+            _error(
+                "walk_forward",
+                f"param_grid.{key}",
+                "doit être une liste non vide.",
+            )
+        category: str | None = None
+        for item in values:
+            if isinstance(item, bool):
+                item_category = "bool"
+            elif isinstance(item, (int, float)):
+                item_category = "number"
+            elif isinstance(item, str):
+                item_category = "string"
+            else:
+                _error(
+                    "walk_forward",
+                    f"param_grid.{key}",
+                    "accepte uniquement des valeurs scalaires.",
+                )
+            if isinstance(item, float) and not isfinite(item):
+                _error(
+                    "walk_forward",
+                    f"param_grid.{key}",
+                    "NaN et Inf sont interdits.",
+                )
+            if category is None:
+                category = item_category
+            elif item_category != category:
+                _error(
+                    "walk_forward",
+                    f"param_grid.{key}",
+                    "doit contenir des types homogènes.",
+                )
+        grid[key] = list(values)
+    return grid
+
+
+def _parse_walk_forward(
+    root: dict[str, Any],
+    benchmark: BenchmarkSettings,
+) -> WalkForwardSettings | None:
+    if "walk_forward" not in root:
+        return None
+    section = _section(root, "walk_forward")
+    _reject_unknown(
+        "walk_forward",
+        section,
+        {
+            "mode",
+            "train_bars",
+            "test_bars",
+            "step_bars",
+            "embargo_bars",
+            "objective",
+            "min_fills",
+            "param_grid",
+        },
+    )
+    train_bars = _integer(
+        "walk_forward",
+        "train_bars",
+        _value("walk_forward", section, "train_bars"),
+    )
+    test_bars = _integer(
+        "walk_forward",
+        "test_bars",
+        _value("walk_forward", section, "test_bars"),
+    )
+    step_bars = _integer(
+        "walk_forward",
+        "step_bars",
+        _value("walk_forward", section, "step_bars", test_bars),
+    )
+    embargo_bars = _integer(
+        "walk_forward",
+        "embargo_bars",
+        _value("walk_forward", section, "embargo_bars", 0),
+    )
+    min_fills = _integer(
+        "walk_forward",
+        "min_fills",
+        _value("walk_forward", section, "min_fills", 1),
+    )
+    if train_bars < 2:
+        _error("walk_forward", "train_bars", "doit être >= 2.")
+    if test_bars < 1:
+        _error("walk_forward", "test_bars", "doit être >= 1.")
+    if step_bars < 1:
+        _error("walk_forward", "step_bars", "doit être >= 1.")
+    if embargo_bars < 0:
+        _error("walk_forward", "embargo_bars", "doit être >= 0.")
+    if min_fills < 0:
+        _error("walk_forward", "min_fills", "doit être >= 0.")
+    objective = _enum(
+        "walk_forward",
+        "objective",
+        _value("walk_forward", section, "objective", "sharpe"),
+        {"sharpe", "sortino", "calmar", "total_return", "cagr", "information_ratio"},
+    )
+    if objective == "information_ratio" and benchmark.mode == "none":
+        _error(
+            "walk_forward",
+            "objective",
+            "information_ratio exige un benchmark différent de 'none'.",
+        )
+    return WalkForwardSettings(
+        mode=_enum(
+            "walk_forward",
+            "mode",
+            _value("walk_forward", section, "mode", "rolling"),
+            {"rolling", "expanding"},
+        ),
+        train_bars=train_bars,
+        test_bars=test_bars,
+        step_bars=step_bars,
+        embargo_bars=embargo_bars,
+        objective=objective,
+        min_fills=min_fills,
+        param_grid=_parse_param_grid(
+            _value("walk_forward", section, "param_grid")
+        ),
+    )
 
 
 def load_universe(manifest_path: str | Path) -> UniverseSpec:
@@ -542,14 +835,40 @@ def load_universe(manifest_path: str | Path) -> UniverseSpec:
     _reject_unknown(
         "racine",
         root,
-        {"portfolio", "execution", "risk", "strategy", "assets", "benchmark"},
+        {
+            "portfolio",
+            "execution",
+            "risk",
+            "strategy",
+            "assets",
+            "benchmark",
+            "fx_rates",
+            "walk_forward",
+        },
     )
     portfolio = _parse_portfolio(root)
     execution = _parse_execution(root)
-    risk = _parse_risk(root)
+    risk = _parse_risk(root, portfolio.allow_short)
     strategy = _parse_strategy(root)
-    assets = _parse_assets(root, portfolio.base_currency, resolved_manifest.parent)
-    benchmark = _parse_benchmark(root, portfolio.base_currency, resolved_manifest.parent)
+    fx_rates = _parse_fx_rates(
+        root,
+        portfolio.base_currency,
+        resolved_manifest.parent,
+    )
+    fx_currencies = set(fx_resolution(portfolio.base_currency, fx_rates))
+    assets = _parse_assets(
+        root,
+        portfolio.base_currency,
+        resolved_manifest.parent,
+        fx_currencies,
+    )
+    benchmark = _parse_benchmark(
+        root,
+        portfolio.base_currency,
+        resolved_manifest.parent,
+        fx_currencies,
+    )
+    walk_forward = _parse_walk_forward(root, benchmark)
     return UniverseSpec(
         portfolio=portfolio,
         execution=execution,
@@ -557,4 +876,6 @@ def load_universe(manifest_path: str | Path) -> UniverseSpec:
         strategy=strategy,
         assets=assets,
         benchmark=benchmark,
+        fx_rates=fx_rates,
+        walk_forward=walk_forward,
     )

@@ -47,6 +47,7 @@ def normalize_target_weights(
     symbols = [asset.symbol for asset in universe.assets]
     known = set(symbols)
     normalized: dict[str, float] = {}
+    allow_short = universe.portfolio.allow_short
     for raw_symbol, raw_weight in raw_weights.items():
         symbol = _normalized_symbol(raw_symbol)
         if symbol not in known:
@@ -61,17 +62,68 @@ def normalize_target_weights(
             raise ValueError(f"Le poids de {symbol} doit être fini.") from exc
         if not isfinite(weight):
             raise ValueError(f"Le poids de {symbol} doit être fini.")
-        if weight < 0:
-            raise ValueError(f"Le poids de {symbol} est négatif ; le short n’est pas supporté.")
-        normalized[symbol] = min(weight, universe.risk.max_weight)
+        if allow_short:
+            normalized[symbol] = max(
+                -universe.risk.max_weight,
+                min(weight, universe.risk.max_weight),
+            )
+        else:
+            if weight < 0:
+                raise ValueError(
+                    f"Le poids de {symbol} est négatif ; le short n’est pas supporté."
+                )
+            normalized[symbol] = min(weight, universe.risk.max_weight)
 
-    max_invested = 1.0 - universe.execution.cash_buffer
-    total = sum(normalized.values())
-    if not isfinite(total):
-        raise ValueError("La somme des poids cibles doit être finie.")
-    if total > max_invested and total > 0:
-        scale = max_invested / total
-        normalized = {symbol: weight * scale for symbol, weight in normalized.items()}
+    if allow_short:
+        net = sum(normalized.values())
+        max_net = universe.risk.max_net_exposure
+        if max_net is not None and abs(net) > max_net:
+            if net > 0.0:
+                dominant_total = sum(
+                    weight for weight in normalized.values() if weight > 0.0
+                )
+                other_total = sum(
+                    weight for weight in normalized.values() if weight < 0.0
+                )
+                scale = (max_net - other_total) / dominant_total
+                normalized = {
+                    symbol: weight * scale if weight > 0.0 else weight
+                    for symbol, weight in normalized.items()
+                }
+            elif net < 0.0:
+                dominant_total = sum(
+                    -weight for weight in normalized.values() if weight < 0.0
+                )
+                other_total = sum(
+                    weight for weight in normalized.values() if weight > 0.0
+                )
+                scale = (other_total + max_net) / dominant_total
+                normalized = {
+                    symbol: weight * scale if weight < 0.0 else weight
+                    for symbol, weight in normalized.items()
+                }
+        gross = sum(abs(weight) for weight in normalized.values())
+        gross_budget = universe.risk.max_gross_exposure * (
+            1.0 - universe.execution.cash_buffer
+        )
+        if gross > gross_budget and gross > 0.0:
+            scale = gross_budget / gross
+            normalized = {
+                symbol: weight * scale for symbol, weight in normalized.items()
+            }
+    else:
+        max_invested = min(
+            universe.risk.max_gross_exposure,
+            1.0 - universe.execution.cash_buffer,
+        )
+        total = sum(normalized.values())
+        if not isfinite(total):
+            raise ValueError("La somme des poids cibles doit être finie.")
+        if total > max_invested and total > 0:
+            scale = max_invested / total
+            normalized = {
+                symbol: weight * scale for symbol, weight in normalized.items()
+            }
 
     return {symbol: normalized.get(symbol, 0.0) for symbol in symbols}
 
@@ -83,7 +135,7 @@ def passes_rebalance_threshold(
     current_qty: float,
     threshold: float,
 ) -> bool:
-    if target_weight == 0.0 and current_qty > 0.0:
+    if target_weight == 0.0 and current_qty != 0.0:
         return True
     return abs(target_weight - current_weight) >= threshold
 

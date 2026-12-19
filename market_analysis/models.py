@@ -100,6 +100,26 @@ class AssetSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class FxPairSpec:
+    base: str
+    quote: str
+    path: Path
+
+    def __post_init__(self) -> None:
+        base = _normalize_code(self.base, "base")
+        quote = _normalize_code(self.quote, "quote")
+        if base == quote:
+            raise ValueError("base et quote doivent être différents.")
+        try:
+            path = Path(self.path)
+        except TypeError as exc:
+            raise ValueError("path doit être un chemin valide.") from exc
+        object.__setattr__(self, "base", base)
+        object.__setattr__(self, "quote", quote)
+        object.__setattr__(self, "path", path)
+
+
+@dataclass(frozen=True, slots=True)
 class MarketSlice:
     timestamp: datetime
     bars: dict[str, PriceBar]
@@ -191,6 +211,10 @@ class PositionSnapshot:
     weight: float
     unrealized_pnl: float
     realized_pnl: float
+    currency: str = "USD"
+    last_fx_rate: float | None = 1.0
+    last_close_local: float | None = None
+    borrow_fees: float = 0.0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -200,7 +224,8 @@ class PositionSnapshot:
 class AssetReport:
     """PnL net de frais ; la contribution est une fraction du cash initial.
 
-    Le PnL latent utilise un cost basis frais inclus, sans double comptage.
+    Le cost basis signé inclut frais de trade et FX. Le PnL latent est
+    ``market_value - cost_basis`` pour les positions longues et short.
     """
 
     symbol: str
@@ -215,6 +240,10 @@ class AssetReport:
     fills_count: int
     traded_notional: float
     pnl_contribution_pct: float = 0.0
+    currency: str = "USD"
+    last_fx_rate: float | None = 1.0
+    last_close_local: float | None = None
+    borrow_fees: float = 0.0
     total_pnl: float = field(init=False)
 
     def __post_init__(self) -> None:
@@ -255,6 +284,12 @@ class BenchmarkReport:
 
 @dataclass(frozen=True, slots=True)
 class PortfolioResult:
+    """Identité : NAV finale - cash initial = somme PnL - emprunts - marge.
+
+    Les frais de trade, le slippage et les frais FX sont déjà inclus dans
+    les PnL réalisés et latents via les flux de cash et le cost basis signé.
+    """
+
     config: dict[str, Any]
     initial_cash: float
     final_cash: float
@@ -290,6 +325,10 @@ class PortfolioResult:
     max_consecutive_losses: int = 0
     correlation_matrix: dict[str, dict[str, float | None]] = field(default_factory=dict)
     benchmark: BenchmarkReport | None = None
+    avg_net_exposure: float = 0.0
+    total_borrow_fees: float = 0.0
+    total_margin_interest: float = 0.0
+    total_fx_fees: float = 0.0
 
     @property
     def final_value(self) -> float:
@@ -351,6 +390,7 @@ class PortfolioResult:
                 "max_drawdown_duration_bars": self.max_drawdown_duration_bars,
                 "calmar": self.calmar,
                 "avg_gross_exposure": self.avg_gross_exposure,
+                "avg_net_exposure": self.avg_net_exposure,
                 "exposure_pct": self.exposure_pct,
                 "avg_cash_weight": self.avg_cash_weight,
                 "turnover": self.turnover,
@@ -365,6 +405,9 @@ class PortfolioResult:
                 "max_consecutive_losses": self.max_consecutive_losses,
                 "total_fees": self.total_fees,
                 "total_slippage_cost": self.total_slippage_cost,
+                "total_borrow_fees": self.total_borrow_fees,
+                "total_margin_interest": self.total_margin_interest,
+                "total_fx_fees": self.total_fx_fees,
                 "fills_count": self.fills_count,
                 "closed_positions_count": self.closed_positions_count,
             },
@@ -373,4 +416,114 @@ class PortfolioResult:
             "fills": [fill.to_dict() for fill in self.fills],
             "correlation_matrix": self.correlation_matrix,
             "benchmark": self.benchmark.to_dict() if self.benchmark else None,
+        }
+
+
+def _optional_isoformat(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class WalkForwardFoldReport:
+    """Bornes de dates inclusives ; un pli sans candidat conserve le cash OOS."""
+
+    fold_index: int = 0
+    train_start: datetime | None = None
+    train_end: datetime | None = None
+    test_start: datetime | None = None
+    test_end: datetime | None = None
+    selected_params: dict[str, Any] | None = None
+    is_score: float | None = None
+    status: str = "ok"
+    oos_initial_cash: float | None = None
+    oos_final_nav: float | None = None
+    oos_total_return: float | None = None
+    oos_cagr: float | None = None
+    oos_sharpe: float | None = None
+    oos_sortino: float | None = None
+    oos_max_drawdown: float | None = None
+    oos_calmar: float | None = None
+    oos_total_fees: float | None = None
+    oos_fills_count: int = 0
+    oos_bar_count: int = 0
+
+    @property
+    def oos_return(self) -> float | None:
+        return self.oos_total_return
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "fold_index": self.fold_index,
+            "train_start": _optional_isoformat(self.train_start),
+            "train_end": _optional_isoformat(self.train_end),
+            "test_start": _optional_isoformat(self.test_start),
+            "test_end": _optional_isoformat(self.test_end),
+            "selected_params": self.selected_params,
+            "is_score": self.is_score,
+            "status": self.status,
+            "oos": {
+                "initial_cash": self.oos_initial_cash,
+                "final_nav": self.oos_final_nav,
+                "total_return": self.oos_total_return,
+                "cagr": self.oos_cagr,
+                "sharpe": self.oos_sharpe,
+                "sortino": self.oos_sortino,
+                "max_drawdown": self.oos_max_drawdown,
+                "calmar": self.oos_calmar,
+                "total_fees": self.oos_total_fees,
+                "fills_count": self.oos_fills_count,
+                "bar_count": self.oos_bar_count,
+            },
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class WalkForwardResult:
+    mode: str = "rolling"
+    train_bars: int = 0
+    test_bars: int = 0
+    step_bars: int = 0
+    embargo_bars: int = 0
+    objective: str = "sharpe"
+    min_fills: int = 0
+    param_grid: dict[str, list[Any]] = field(default_factory=dict)
+    folds: tuple[WalkForwardFoldReport, ...] = ()
+    oos_aggregated: bool = False
+    oos_initial_cash: float | None = None
+    oos_final_nav: float | None = None
+    oos_total_return: float | None = None
+    oos_cagr: float | None = None
+    oos_sharpe: float | None = None
+    oos_sortino: float | None = None
+    oos_max_drawdown: float | None = None
+    oos_calmar: float | None = None
+    oos_total_fees: float | None = None
+    oos_bar_count: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "config": {
+                "mode": self.mode,
+                "train_bars": self.train_bars,
+                "test_bars": self.test_bars,
+                "step_bars": self.step_bars,
+                "embargo_bars": self.embargo_bars,
+                "objective": self.objective,
+                "min_fills": self.min_fills,
+                "param_grid": self.param_grid,
+            },
+            "folds": [fold.to_dict() for fold in self.folds],
+            "oos": {
+                "aggregated": self.oos_aggregated,
+                "initial_cash": self.oos_initial_cash,
+                "final_nav": self.oos_final_nav,
+                "total_return": self.oos_total_return,
+                "cagr": self.oos_cagr,
+                "sharpe": self.oos_sharpe,
+                "sortino": self.oos_sortino,
+                "max_drawdown": self.oos_max_drawdown,
+                "calmar": self.oos_calmar,
+                "total_fees": self.oos_total_fees,
+                "bar_count": self.oos_bar_count,
+            },
         }
