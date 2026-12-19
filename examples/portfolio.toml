@@ -1,0 +1,51 @@
+# Exemple entièrement synthétique pour le Lot 1.
+[portfolio]
+base_currency = "USD"
+initial_cash = 100000.0
+periods_per_year = 252
+risk_free_rate = 0.0
+calendar_mode = "union"
+allow_short = false
+allow_fractional = true
+missing_order_policy = "carry"
+close_on_end = false
+
+[execution]
+default_fee_bps = 5.0
+default_slippage_bps = 1.0
+cash_buffer = 0.01
+
+[risk]
+max_weight = 0.40
+rebalance_schedule = "monthly"
+rebalance_threshold = 0.02
+
+[strategy]
+name = "inverse_volatility"
+lookback = 20
+min_periods = 2
+
+# Actif synthétique A : absence du 2024-01-03.
+[[assets]]
+symbol = "ASSET_A"
+path = "data/synthetic_asset_a.csv"
+currency = "USD"
+fee_bps = 3.0
+slippage_bps = 1.0
+
+# Actif synthétique B : absence du 2024-01-02.
+[[assets]]
+symbol = "ASSET_B"
+path = "data/synthetic_asset_b.csv"
+currency = "USD"
+
+# Actif synthétique C : début et fin décalés.
+[[assets]]
+symbol = "ASSET_C"
+path = "data/synthetic_asset_c.csv"
+currency = "USD"
+fee_bps = 2.0
+slippage_bps = 0.5
+
+[benchmark]
+mode = "equal_weight"
