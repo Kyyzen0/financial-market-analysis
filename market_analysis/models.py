@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
@@ -198,6 +198,11 @@ class PositionSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class AssetReport:
+    """PnL net de frais ; la contribution est une fraction du cash initial.
+
+    Le PnL latent utilise un cost basis frais inclus, sans double comptage.
+    """
+
     symbol: str
     final_quantity: float
     avg_entry_price: float
@@ -209,6 +214,40 @@ class AssetReport:
     total_slippage_cost: float
     fills_count: int
     traded_notional: float
+    pnl_contribution_pct: float = 0.0
+    total_pnl: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "total_pnl",
+            self.realized_pnl + self.unrealized_pnl,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkReport:
+    mode: str
+    symbol: str | None
+    initial_cash: float
+    final_nav: float
+    total_return: float
+    cagr: float | None
+    volatility: float | None
+    sharpe: float | None
+    sortino: float | None
+    max_drawdown: float
+    calmar: float | None
+    total_fees: float
+    total_slippage_cost: float
+    excess_total_return: float | None
+    excess_cagr: float | None
+    tracking_error: float | None
+    information_ratio: float | None
+    beta: float | None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -239,6 +278,18 @@ class PortfolioResult:
     start: datetime | None = None
     end: datetime | None = None
     bar_count: int = 0
+    calmar: float | None = None
+    max_drawdown_duration_bars: int = 0
+    annualized_turnover: float = 0.0
+    exits_count: int = 0
+    win_rate: float | None = None
+    profit_factor: float | None = None
+    avg_win: float | None = None
+    avg_loss: float | None = None
+    expectancy_per_exit: float | None = None
+    max_consecutive_losses: int = 0
+    correlation_matrix: dict[str, dict[str, float | None]] = field(default_factory=dict)
+    benchmark: BenchmarkReport | None = None
 
     @property
     def final_value(self) -> float:
@@ -297,11 +348,21 @@ class PortfolioResult:
                 "sortino_ratio": self.sortino_ratio,
                 "max_drawdown": self.max_drawdown,
                 "max_drawdown_pct": self.max_drawdown_pct,
+                "max_drawdown_duration_bars": self.max_drawdown_duration_bars,
+                "calmar": self.calmar,
                 "avg_gross_exposure": self.avg_gross_exposure,
                 "exposure_pct": self.exposure_pct,
                 "avg_cash_weight": self.avg_cash_weight,
                 "turnover": self.turnover,
+                "annualized_turnover": self.annualized_turnover,
                 "turnover_convention": "two_way_traded_notional_over_avg_nav",
+                "exits_count": self.exits_count,
+                "win_rate": self.win_rate,
+                "profit_factor": self.profit_factor,
+                "avg_win": self.avg_win,
+                "avg_loss": self.avg_loss,
+                "expectancy_per_exit": self.expectancy_per_exit,
+                "max_consecutive_losses": self.max_consecutive_losses,
                 "total_fees": self.total_fees,
                 "total_slippage_cost": self.total_slippage_cost,
                 "fills_count": self.fills_count,
@@ -310,4 +371,6 @@ class PortfolioResult:
             "final_positions": [position.to_dict() for position in self.final_positions],
             "assets": [asset.to_dict() for asset in self.assets],
             "fills": [fill.to_dict() for fill in self.fills],
+            "correlation_matrix": self.correlation_matrix,
+            "benchmark": self.benchmark.to_dict() if self.benchmark else None,
         }

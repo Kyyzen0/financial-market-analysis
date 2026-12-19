@@ -1,21 +1,31 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import csv
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from math import floor, isfinite, sqrt
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
-from .data import DataValidationError, iter_asset_slices
+from .data import DataValidationError, _read_bars, iter_asset_slices
 from .indicators import IndicatorConfig, IndicatorSnapshot, IndicatorSuite
+from .metrics import (
+    BenchmarkComparisonAccumulator,
+    ExitMetricsAccumulator,
+    OnlineCorrelationMatrix,
+    ReturnMetricsAccumulator,
+)
 from .models import (
     AssetReport,
     AssetSpec,
+    BenchmarkReport,
     Fill,
     MarketSlice,
     PortfolioResult,
     PositionSnapshot,
+    PriceBar,
 )
 from .risk import (
     normalize_target_weights,
@@ -23,50 +33,24 @@ from .risk import (
     quantize_order_qty,
     should_rebalance,
 )
-from .strategy import TrendStrategy
+from .strategy import (
+    CrossSectionalMomentumStrategy,
+    InverseVolatilityStrategy,
+    PortfolioStrategy,
+    TrendStrategy,
+    _param_bool,
+    _param_float,
+    _param_int,
+    _reject_unknown_params,
+)
 from .universe import UniverseSpec
-
-
-class PortfolioStrategy(Protocol):
-    def on_slice(
-        self,
-        market_slice: MarketSlice,
-        indicators: Mapping[str, IndicatorSnapshot],
-    ) -> Mapping[str, float] | None:
-        ...
-
-
-def _param_int(params: Mapping[str, Any], name: str, default: int) -> int:
-    value = params.get(name, default)
-    if type(value) is not int:
-        raise DataValidationError(f"[strategy] clé '{name}' : doit être un entier.")
-    return value
-
-
-def _param_float(params: Mapping[str, Any], name: str, default: float) -> float:
-    value = params.get(name, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise DataValidationError(f"[strategy] clé '{name}' : doit être un nombre.")
-    try:
-        normalized = float(value)
-    except OverflowError as exc:
-        raise DataValidationError(f"[strategy] clé '{name}' : doit être fini.") from exc
-    if not isfinite(normalized):
-        raise DataValidationError(f"[strategy] clé '{name}' : doit être fini.")
-    return normalized
-
-
-def _param_bool(params: Mapping[str, Any], name: str, default: bool) -> bool:
-    value = params.get(name, default)
-    if type(value) is not bool:
-        raise DataValidationError(f"[strategy] clé '{name}' : doit être un booléen.")
-    return value
 
 
 class _EqualWeightStrategy:
     def __init__(self, universe: UniverseSpec) -> None:
         self.symbols = tuple(asset.symbol for asset in universe.assets)
         params = universe.strategy.params if universe.strategy else {}
+        _reject_unknown_params(params, {"active_only"})
         self.active_only = _param_bool(params, "active_only", False)
         self.seen: set[str] = set()
 
@@ -98,6 +82,10 @@ class _FixedWeightsStrategy:
 class _SmaRsiStrategy:
     def __init__(self, universe: UniverseSpec) -> None:
         params = universe.strategy.params if universe.strategy else {}
+        _reject_unknown_params(
+            params,
+            {"fast", "slow", "rsi", "rsi_threshold", "use_rsi_filter"},
+        )
         self.indicator_config = IndicatorConfig(
             fast_period=_param_int(params, "fast", 20),
             slow_period=_param_int(params, "slow", 50),
@@ -134,7 +122,7 @@ class _SmaRsiStrategy:
 
 def build_portfolio_strategy(universe: UniverseSpec) -> PortfolioStrategy:
     if universe.portfolio.allow_short:
-        raise DataValidationError("allow_short=true n’est pas encore supporté dans le Lot 2.")
+        raise DataValidationError("allow_short=true n’est pas encore supporté.")
     if universe.strategy is None:
         return _EqualWeightStrategy(universe)
 
@@ -143,6 +131,7 @@ def build_portfolio_strategy(universe: UniverseSpec) -> PortfolioStrategy:
     if name == "equal_weight":
         return _EqualWeightStrategy(universe)
     if name == "fixed_weights":
+        _reject_unknown_params(params, {"weights"})
         raw_weights = params.get("weights")
         if not isinstance(raw_weights, Mapping):
             raise DataValidationError(
@@ -162,7 +151,12 @@ def build_portfolio_strategy(universe: UniverseSpec) -> PortfolioStrategy:
         return _FixedWeightsStrategy(normalized)
     if name == "sma_rsi":
         return _SmaRsiStrategy(universe)
-    raise DataValidationError(f"Stratégie '{name}' non supportée dans le Lot 2.")
+    symbols = tuple(asset.symbol for asset in universe.assets)
+    if name == "cross_sectional_momentum":
+        return CrossSectionalMomentumStrategy(symbols, params)
+    if name == "inverse_volatility":
+        return InverseVolatilityStrategy(symbols, params)
+    raise DataValidationError(f"Stratégie '{name}' non supportée.")
 
 
 @dataclass(slots=True)
@@ -281,12 +275,216 @@ def _config_to_dict(universe: UniverseSpec) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _NavRecord:
+    timestamp: datetime
+    nav: float
+    cash: float
+    invested_value: float
+    gross_exposure: float
+    cash_weight: float
+    period_return: float | None
+    drawdown: float
+    cumulative_fees: float
+
+
+@dataclass(frozen=True, slots=True)
+class _BenchmarkNavRecord:
+    nav: float
+    period_return: float | None
+    drawdown: float
+
+
+@dataclass(slots=True)
+class _BenchmarkAssetState:
+    spec: AssetSpec
+    cash: float
+    quantity: float = 0.0
+    last_close: float | None = None
+    invested: bool = False
+
+
+class _BenchmarkEngine:
+    def __init__(
+        self,
+        universe: UniverseSpec,
+        stream: Iterator[PriceBar] | None,
+    ) -> None:
+        self.universe = universe
+        self.mode = universe.benchmark.mode
+        self.initial_cash = universe.portfolio.initial_cash
+        self.states: dict[str, _BenchmarkAssetState] = {}
+        self.stream = stream
+        self.next_bar: PriceBar | None = None
+        self.started = self.mode == "equal_weight"
+        self.total_fees = 0.0
+        self.total_slippage_cost = 0.0
+        self.metrics = (
+            ReturnMetricsAccumulator(
+                self.initial_cash,
+                universe.portfolio.periods_per_year,
+                universe.portfolio.risk_free_rate,
+            )
+            if self.mode != "none"
+            else None
+        )
+        if self.mode == "equal_weight":
+            envelope = self.initial_cash / len(universe.assets)
+            self.states = {
+                asset.symbol: _BenchmarkAssetState(asset, envelope)
+                for asset in universe.assets
+            }
+        elif self.mode == "asset":
+            settings = universe.benchmark
+            if not settings.symbol or not settings.path:
+                raise DataValidationError("Benchmark asset : symbol et path sont obligatoires.")
+            spec = AssetSpec(
+                settings.symbol,
+                settings.path,
+                settings.currency or universe.portfolio.base_currency,
+            )
+            self.states[spec.symbol] = _BenchmarkAssetState(spec, self.initial_cash)
+            if stream is None:
+                raise DataValidationError("Benchmark asset : flux CSV manquant.")
+            self.next_bar = next(stream, None)
+        for state in self.states.values():
+            fee_rate = universe.effective_fee_bps(state.spec) / 10_000.0
+            slippage_rate = universe.effective_slippage_bps(state.spec) / 10_000.0
+            if not 0.0 <= fee_rate < 1.0 or not 0.0 <= slippage_rate < 1.0:
+                raise DataValidationError(
+                    f"Les frais et le slippage du benchmark {state.spec.symbol} doivent être < 10000 bps."
+                )
+
+    def _invest(self, state: _BenchmarkAssetState, bar: PriceBar) -> None:
+        fee_rate = self.universe.effective_fee_bps(state.spec) / 10_000.0
+        slippage_rate = self.universe.effective_slippage_bps(state.spec) / 10_000.0
+        fill_price = bar.open * (1.0 + slippage_rate)
+        quantity = state.cash / (fill_price * (1.0 + fee_rate))
+        gross = quantity * fill_price
+        fee = gross * fee_rate
+        state.cash -= gross + fee
+        if -1e-9 <= state.cash < 0.0:
+            state.cash = 0.0
+        if state.cash < 0.0:
+            raise AssertionError("Enveloppe de benchmark négative.")
+        state.quantity = quantity
+        state.last_close = bar.close
+        state.invested = True
+        self.total_fees += fee
+        self.total_slippage_cost += abs(fill_price - bar.open) * quantity
+
+    def _close_all(self) -> None:
+        for state in self.states.values():
+            if state.quantity <= 0.0:
+                continue
+            if state.last_close is None:
+                raise AssertionError("Clôture du benchmark sans prix.")
+            fee_rate = self.universe.effective_fee_bps(state.spec) / 10_000.0
+            slippage_rate = self.universe.effective_slippage_bps(state.spec) / 10_000.0
+            fill_price = state.last_close * (1.0 - slippage_rate)
+            quantity = state.quantity
+            gross = quantity * fill_price
+            fee = gross * fee_rate
+            state.cash += gross - fee
+            state.quantity = 0.0
+            self.total_fees += fee
+            self.total_slippage_cost += abs(fill_price - state.last_close) * quantity
+
+    def update(self, market_slice: MarketSlice, is_last: bool) -> None:
+        if self.mode == "none":
+            return
+        if self.mode == "asset":
+            state = next(iter(self.states.values()))
+            while self.next_bar is not None and self.next_bar.timestamp <= market_slice.timestamp:
+                bar = self.next_bar
+                if not state.invested:
+                    self._invest(state, bar)
+                else:
+                    state.last_close = bar.close
+                self.started = True
+                assert self.stream is not None
+                self.next_bar = next(self.stream, None)
+        else:
+            for symbol, bar in market_slice.bars.items():
+                state = self.states[symbol]
+                if not state.invested:
+                    self._invest(state, bar)
+                else:
+                    state.last_close = bar.close
+        if is_last and self.universe.portfolio.close_on_end:
+            self._close_all()
+
+    def record(self, timestamp: datetime) -> _BenchmarkNavRecord | None:
+        if self.metrics is None or not self.started:
+            return None
+        nav = 0.0
+        for state in self.states.values():
+            nav += state.cash
+            if state.quantity > 0.0:
+                if state.last_close is None:
+                    raise AssertionError("Valorisation du benchmark sans prix.")
+                nav += state.quantity * state.last_close
+        self.metrics.update(timestamp, nav)
+        return _BenchmarkNavRecord(
+            nav=nav,
+            period_return=self.metrics.last_period_return,
+            drawdown=self.metrics.current_drawdown,
+        )
+
+    def report(
+        self,
+        comparison: BenchmarkComparisonAccumulator,
+        portfolio_total_return: float,
+        portfolio_cagr: float | None,
+    ) -> BenchmarkReport | None:
+        if self.metrics is None:
+            return None
+        benchmark_cagr = self.metrics.cagr
+        symbol = next(iter(self.states)) if self.mode == "asset" else None
+        return BenchmarkReport(
+            mode=self.mode,
+            symbol=symbol,
+            initial_cash=self.initial_cash,
+            final_nav=self.metrics.final_nav,
+            total_return=self.metrics.total_return,
+            cagr=benchmark_cagr,
+            volatility=self.metrics.volatility,
+            sharpe=self.metrics.sharpe,
+            sortino=self.metrics.sortino,
+            max_drawdown=self.metrics.max_drawdown,
+            calmar=self.metrics.calmar,
+            total_fees=self.total_fees,
+            total_slippage_cost=self.total_slippage_cost,
+            excess_total_return=portfolio_total_return - self.metrics.total_return,
+            excess_cagr=(
+                portfolio_cagr - benchmark_cagr
+                if portfolio_cagr is not None and benchmark_cagr is not None
+                else None
+            ),
+            tracking_error=comparison.tracking_error,
+            information_ratio=comparison.information_ratio,
+            beta=comparison.beta,
+        )
+
+
 class PortfolioEngine:
-    def __init__(self, universe: UniverseSpec, strategy: PortfolioStrategy) -> None:
+    def __init__(
+        self,
+        universe: UniverseSpec,
+        strategy: PortfolioStrategy,
+        *,
+        benchmark_stream: Iterator[PriceBar] | None = None,
+        retain_fills: bool = True,
+        equity_writer: Any = None,
+        trades_writer: Any = None,
+    ) -> None:
         if universe.portfolio.allow_short:
-            raise DataValidationError("allow_short=true n’est pas encore supporté dans le Lot 2.")
+            raise DataValidationError("allow_short=true n’est pas encore supporté.")
         self.universe = universe
         self.strategy = strategy
+        self.retain_fills = retain_fills
+        self.equity_writer = equity_writer
+        self.trades_writer = trades_writer
         indicator_config = getattr(strategy, "indicator_config", None)
         self.states = {
             asset.symbol: _AssetState(
@@ -308,10 +506,22 @@ class PortfolioEngine:
         self.last_rebalance_ts: datetime | None = None
         self.indicator_snapshots: dict[str, IndicatorSnapshot] = {}
         self.fills: list[Fill] = []
+        self.fills_count = 0
         self.total_fees = 0.0
         self.total_slippage_cost = 0.0
         self.traded_notional = 0.0
         self.stats = _ReturnStats()
+        self.exit_metrics = ExitMetricsAccumulator()
+        self.return_metrics = ReturnMetricsAccumulator(
+            universe.portfolio.initial_cash,
+            universe.portfolio.periods_per_year,
+            universe.portfolio.risk_free_rate,
+        )
+        self.correlations = OnlineCorrelationMatrix(self.states)
+        self.comparison = BenchmarkComparisonAccumulator(
+            universe.portfolio.periods_per_year
+        )
+        self.benchmark = _BenchmarkEngine(universe, benchmark_stream)
         self.rf_per_period = (
             universe.portfolio.risk_free_rate / universe.portfolio.periods_per_year
         )
@@ -351,6 +561,7 @@ class PortfolioEngine:
         notional: float,
         fee: float,
         reason: str,
+        realized_pnl: float | None = None,
     ) -> None:
         slippage_cost = abs(fill_price - market_price) * quantity
         fill = Fill(
@@ -365,7 +576,9 @@ class PortfolioEngine:
             slippage_cost=slippage_cost,
             reason=reason,
         )
-        self.fills.append(fill)
+        if self.retain_fills:
+            self.fills.append(fill)
+        self.fills_count += 1
         state.fills_count += 1
         state.total_fees += fee
         state.total_slippage_cost += slippage_cost
@@ -373,6 +586,22 @@ class PortfolioEngine:
         self.total_fees += fee
         self.total_slippage_cost += slippage_cost
         self.traded_notional += notional
+        if self.trades_writer is not None:
+            self.trades_writer.writerow(
+                (
+                    fill.timestamp.isoformat(),
+                    fill.symbol,
+                    fill.side,
+                    fill.quantity,
+                    fill.market_price,
+                    fill.fill_price,
+                    fill.notional,
+                    fill.fee,
+                    fill.slippage_cost,
+                    "" if realized_pnl is None else realized_pnl,
+                    fill.reason,
+                )
+            )
 
     def _buy(
         self,
@@ -453,7 +682,9 @@ class PortfolioEngine:
         net_proceeds = gross - fee
         previous_quantity = state.quantity
         removed_cost = state.cost_basis * quantity / previous_quantity
-        state.realized_pnl += net_proceeds - removed_cost
+        fill_realized_pnl = net_proceeds - removed_cost
+        state.realized_pnl += fill_realized_pnl
+        self.exit_metrics.update(fill_realized_pnl)
         remaining = previous_quantity - quantity
         if remaining <= 1e-12:
             state.quantity = 0.0
@@ -475,6 +706,7 @@ class PortfolioEngine:
             gross,
             fee,
             reason,
+            fill_realized_pnl,
         )
 
     def _scale_buy_orders(self, orders: list[_BuyOrder]) -> None:
@@ -611,7 +843,7 @@ class PortfolioEngine:
                 self.indicator_snapshots[symbol] = state.indicators.update(bar)
         return dict(self.indicator_snapshots)
 
-    def _record_nav(self) -> None:
+    def _record_nav(self, timestamp: datetime) -> _NavRecord:
         self._normalize_cash()
         invested_value = 0.0
         gross_value = 0.0
@@ -637,12 +869,26 @@ class PortfolioEngine:
             drawdown = (self.peak_nav - nav) / self.peak_nav
             self.max_drawdown = max(self.max_drawdown, drawdown)
 
-        self.gross_exposure_sum += gross_value / abs(nav) if nav != 0.0 else 0.0
-        self.cash_weight_sum += self.cash / nav if nav > 0.0 else 0.0
+        gross_exposure = gross_value / abs(nav) if nav != 0.0 else 0.0
+        cash_weight = self.cash / nav if nav > 0.0 else 0.0
+        self.gross_exposure_sum += gross_exposure
+        self.cash_weight_sum += cash_weight
         self.nav_sum += nav
         self.bar_count += 1
+        self.return_metrics.update(timestamp, nav, gross_exposure, cash_weight)
         self.previous_nav = nav
         self.last_nav = nav
+        return _NavRecord(
+            timestamp=timestamp,
+            nav=nav,
+            cash=self.cash,
+            invested_value=invested_value,
+            gross_exposure=gross_exposure,
+            cash_weight=cash_weight,
+            period_return=self.return_metrics.last_period_return,
+            drawdown=self.return_metrics.current_drawdown,
+            cumulative_fees=self.total_fees,
+        )
 
     def _close_positions(self, market_slice: MarketSlice) -> None:
         for symbol in sorted(self.states):
@@ -666,18 +912,36 @@ class PortfolioEngine:
         while current is not None:
             following = next(iterator, None)
             is_last = following is None
+            if self.end is not None and current.timestamp <= self.end:
+                raise DataValidationError(
+                    "Les tranches doivent avoir des horodatages strictement croissants."
+                )
             if self.start is None:
                 self.start = current.timestamp
             self.end = current.timestamp
 
             self._execute_pending(current)
             indicators = self._update_indicators(current)
+            self.correlations.update(self.bar_count, current.bars)
+            self.benchmark.update(current, is_last)
             if is_last and self.universe.portfolio.close_on_end:
                 self._close_positions(current)
-                self._record_nav()
-            else:
-                self._record_nav()
-                raw_targets = self.strategy.on_slice(current, indicators)
+            nav_record = self._record_nav(current.timestamp)
+            benchmark_record = self.benchmark.record(current.timestamp)
+            self.comparison.start(current.timestamp)
+            if (
+                nav_record.period_return is not None
+                and benchmark_record is not None
+                and benchmark_record.period_return is not None
+            ):
+                self.comparison.update(
+                    nav_record.period_return,
+                    benchmark_record.period_return,
+                    current.timestamp,
+                )
+
+            raw_targets = self.strategy.on_slice(current, indicators)
+            if not (is_last and self.universe.portfolio.close_on_end):
                 if raw_targets is not None and should_rebalance(
                     current.timestamp,
                     self.last_rebalance_ts,
@@ -686,6 +950,32 @@ class PortfolioEngine:
                     normalized = normalize_target_weights(raw_targets, self.universe)
                     self.pending_targets.update(normalized)
                     self.last_rebalance_ts = current.timestamp
+            if self.equity_writer is not None:
+                self.equity_writer.writerow(
+                    (
+                        nav_record.timestamp.isoformat(),
+                        nav_record.nav,
+                        nav_record.cash,
+                        nav_record.invested_value,
+                        nav_record.gross_exposure,
+                        nav_record.cash_weight,
+                        (
+                            ""
+                            if nav_record.period_return is None
+                            else nav_record.period_return
+                        ),
+                        nav_record.drawdown,
+                        nav_record.cumulative_fees,
+                        "" if benchmark_record is None else benchmark_record.nav,
+                        (
+                            ""
+                            if benchmark_record is None
+                            or benchmark_record.period_return is None
+                            else benchmark_record.period_return
+                        ),
+                        "" if benchmark_record is None else benchmark_record.drawdown,
+                    )
+                )
             current = following
         return self._build_result()
 
@@ -709,6 +999,7 @@ class PortfolioEngine:
             mark_price = state.last_close if state.last_close is not None else 0.0
             market_value = state.quantity * mark_price
             unrealized_pnl = market_value - state.cost_basis if state.quantity > 0.0 else 0.0
+            total_pnl = state.realized_pnl + unrealized_pnl
             assets.append(
                 AssetReport(
                     symbol=symbol,
@@ -722,6 +1013,9 @@ class PortfolioEngine:
                     total_slippage_cost=state.total_slippage_cost,
                     fills_count=state.fills_count,
                     traded_notional=state.traded_notional,
+                    pnl_contribution_pct=(
+                        total_pnl / initial_cash if initial_cash > 0.0 else 0.0
+                    ),
                 )
             )
             if state.quantity > 0.0:
@@ -759,7 +1053,7 @@ class PortfolioEngine:
             turnover=turnover,
             total_fees=self.total_fees,
             total_slippage_cost=self.total_slippage_cost,
-            fills_count=len(self.fills),
+            fills_count=self.fills_count,
             closed_positions_count=sum(
                 state.closed_positions_count for state in self.states.values()
             ),
@@ -769,21 +1063,110 @@ class PortfolioEngine:
             start=self.start,
             end=self.end,
             bar_count=self.bar_count,
+            calmar=self.return_metrics.calmar,
+            max_drawdown_duration_bars=(
+                self.return_metrics.max_drawdown_duration_bars
+            ),
+            annualized_turnover=self.return_metrics.annualized_turnover(
+                self.traded_notional
+            ),
+            exits_count=self.exit_metrics.exits_count,
+            win_rate=self.exit_metrics.win_rate,
+            profit_factor=self.exit_metrics.profit_factor,
+            avg_win=self.exit_metrics.avg_win,
+            avg_loss=self.exit_metrics.avg_loss,
+            expectancy_per_exit=self.exit_metrics.expectancy_per_exit,
+            max_consecutive_losses=self.exit_metrics.max_consecutive_losses,
+            correlation_matrix=self.correlations.correlation_matrix(),
+            benchmark=self.benchmark.report(
+                self.comparison,
+                total_return,
+                cagr,
+            ),
         )
+
+
+_EQUITY_CSV_HEADER = (
+    "timestamp",
+    "nav",
+    "cash",
+    "invested_value",
+    "gross_exposure",
+    "cash_weight",
+    "period_return",
+    "drawdown",
+    "cumulative_fees",
+    "benchmark_nav",
+    "benchmark_return",
+    "benchmark_drawdown",
+)
+_TRADES_CSV_HEADER = (
+    "timestamp",
+    "symbol",
+    "side",
+    "quantity",
+    "market_price",
+    "fill_price",
+    "notional",
+    "fee",
+    "slippage_cost",
+    "realized_pnl",
+    "reason",
+)
 
 
 def run_portfolio(
     universe: UniverseSpec,
     strategy: PortfolioStrategy | None = None,
     slices: Iterable[MarketSlice] | None = None,
+    *,
+    equity_csv_path: str | Path | None = None,
+    trades_csv_path: str | Path | None = None,
+    retain_fills: bool = True,
 ) -> PortfolioResult:
-    """Turnover two-way : somme des notionnels achetés et vendus / NAV close moyenne."""
+    """Turnover two-way ; les achats ont un realized_pnl CSV vide."""
     if universe.portfolio.allow_short:
-        raise DataValidationError("allow_short=true n’est pas encore supporté dans le Lot 2.")
+        raise DataValidationError("allow_short=true n’est pas encore supporté.")
     selected_strategy = strategy or build_portfolio_strategy(universe)
-    selected_slices = (
-        iter_asset_slices(universe.assets, universe.portfolio.calendar_mode)
-        if slices is None
-        else slices
-    )
-    return PortfolioEngine(universe, selected_strategy).run(selected_slices)
+    with ExitStack() as stack:
+        equity_writer = None
+        trades_writer = None
+        if equity_csv_path is not None:
+            handle = stack.enter_context(
+                Path(equity_csv_path).open("w", encoding="utf-8", newline="")
+            )
+            equity_writer = csv.writer(handle, lineterminator="\n")
+            equity_writer.writerow(_EQUITY_CSV_HEADER)
+        if trades_csv_path is not None:
+            handle = stack.enter_context(
+                Path(trades_csv_path).open("w", encoding="utf-8", newline="")
+            )
+            trades_writer = csv.writer(handle, lineterminator="\n")
+            trades_writer.writerow(_TRADES_CSV_HEADER)
+
+        benchmark_stream: Iterator[PriceBar] | None = None
+        if universe.benchmark.mode == "asset":
+            benchmark_path = universe.benchmark.path
+            if benchmark_path is None:
+                raise DataValidationError("Benchmark asset : path est obligatoire.")
+            handle = stack.enter_context(
+                benchmark_path.open("r", encoding="utf-8-sig", newline="")
+            )
+            benchmark_stream = _read_bars(handle, allow_empty=True)
+        selected_slices = (
+            iter_asset_slices(universe.assets, universe.portfolio.calendar_mode)
+            if slices is None
+            else slices
+        )
+        close_slices = getattr(selected_slices, "close", None)
+        if close_slices is not None:
+            stack.callback(close_slices)
+        engine = PortfolioEngine(
+            universe,
+            selected_strategy,
+            benchmark_stream=benchmark_stream,
+            retain_fills=retain_fills,
+            equity_writer=equity_writer,
+            trades_writer=trades_writer,
+        )
+        return engine.run(selected_slices)

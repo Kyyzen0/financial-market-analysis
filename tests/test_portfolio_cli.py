@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import io
 import json
 import tempfile
@@ -79,6 +80,92 @@ class PortfolioCLITests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertEqual(stdout, "")
         self.assertIn("non supportée", stderr)
+
+    def test_streaming_flags_and_no_fills(self) -> None:
+        equity = self.directory / "equity.csv"
+        trades = self.directory / "trades.csv"
+        status, stdout, stderr = self.run_cli(
+            [
+                "portfolio",
+                str(self.manifest),
+                "--json",
+                "--equity-csv",
+                str(equity),
+                "--trades-csv",
+                str(trades),
+                "--no-fills",
+            ]
+        )
+        self.assertEqual(status, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["fills"], [])
+        self.assertGreater(payload["performance"]["fills_count"], 0)
+        self.assertEqual(payload["benchmark"]["mode"], "equal_weight")
+        self.assertIn("calmar", payload["performance"])
+        self.assertIn("annualized_turnover", payload["performance"])
+        self.assertIn("correlation_matrix", payload)
+        with equity.open(newline="", encoding="utf-8") as handle:
+            equity_rows = list(csv.DictReader(handle))
+        with trades.open(newline="", encoding="utf-8") as handle:
+            trade_rows = list(csv.DictReader(handle))
+        self.assertEqual(len(equity_rows), payload["period"]["bars"])
+        self.assertEqual(len(trade_rows), payload["performance"]["fills_count"])
+        self.assertNotEqual(equity_rows[-1]["benchmark_nav"], "")
+
+    def test_summary_includes_lot3_metrics_and_export_paths(self) -> None:
+        equity = self.directory / "summary-equity.csv"
+        trades = self.directory / "summary-trades.csv"
+        status, stdout, stderr = self.run_cli(
+            [
+                "portfolio",
+                str(self.manifest),
+                "--equity-csv",
+                str(equity),
+                "--trades-csv",
+                str(trades),
+            ]
+        )
+        self.assertEqual(status, 0, stderr)
+        for expected in (
+            "Calmar",
+            "Profit Factor",
+            "Win Rate (sorties)",
+            "Max Pertes Consécutives",
+            "Turnover annualisé",
+            "Benchmark (equal_weight)",
+            "Tracking error",
+            "Information ratio",
+            "Beta",
+            "Contribution",
+            "Matrice de corrélation",
+            str(equity),
+            str(trades),
+        ):
+            self.assertIn(expected, stdout)
+
+    def test_advanced_strategy_end_to_end_with_benchmark(self) -> None:
+        copytree(self.manifest.parent / "data", self.directory / "data")
+        manifest = self.directory / "momentum.toml"
+        content = self.manifest.read_text(encoding="utf-8").replace(
+            'name = "equal_weight"',
+            'name = "cross_sectional_momentum"',
+        ).replace(
+            "active_only = false",
+            "lookback = 1\ntop_k = 2\npositive_only = true",
+        )
+        manifest.write_text(content, encoding="utf-8")
+        status, stdout, stderr = self.run_cli(
+            ["portfolio", str(manifest), "--json", "--no-fills"]
+        )
+        self.assertEqual(status, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(
+            payload["config"]["strategy"]["name"],
+            "cross_sectional_momentum",
+        )
+        self.assertEqual(payload["benchmark"]["mode"], "equal_weight")
+        self.assertGreater(payload["performance"]["fills_count"], 0)
+        self.assertEqual(payload["fills"], [])
 
 
 if __name__ == "__main__":
