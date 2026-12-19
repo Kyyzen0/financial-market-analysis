@@ -6,16 +6,20 @@ from .data import (
     load_bars,
     read_bars,
 )
+from .fx import FxConverter
 from .indicators import IndicatorConfig, IndicatorSnapshot, IndicatorSuite
 from .models import (
     AssetReport,
     AssetSpec,
     BenchmarkReport,
     Fill,
+    FxPairSpec,
     MarketSlice,
     PortfolioResult,
     PositionSnapshot,
     PriceBar,
+    WalkForwardFoldReport,
+    WalkForwardResult,
 )
 from .portfolio import (
     PortfolioEngine,
@@ -29,7 +33,13 @@ from .risk import (
     quantize_order_qty,
     should_rebalance,
 )
-from .strategy import SignalEvent, TrendStrategy
+from .strategy import (
+    CrossSectionalMomentumStrategy,
+    InverseVolatilityStrategy,
+    SignalEvent,
+    TrendStrategy,
+    with_strategy_params,
+)
 from .universe import (
     BenchmarkSettings,
     ExecutionSettings,
@@ -37,8 +47,10 @@ from .universe import (
     RiskSettings,
     StrategySettings,
     UniverseSpec,
+    WalkForwardSettings,
     load_universe,
 )
+from .walkforward import run_walk_forward
 
 __version__ = "0.1.0"
 
@@ -50,12 +62,16 @@ __all__ = [
     "BacktestResult",
     "BenchmarkReport",
     "BenchmarkSettings",
+    "CrossSectionalMomentumStrategy",
     "DataValidationError",
     "ExecutionSettings",
     "Fill",
+    "FxConverter",
+    "FxPairSpec",
     "IndicatorConfig",
     "IndicatorSnapshot",
     "IndicatorSuite",
+    "InverseVolatilityStrategy",
     "MarketSlice",
     "PortfolioEngine",
     "PortfolioResult",
@@ -69,6 +85,9 @@ __all__ = [
     "Trade",
     "TrendStrategy",
     "UniverseSpec",
+    "WalkForwardFoldReport",
+    "WalkForwardResult",
+    "WalkForwardSettings",
     "build_portfolio_strategy",
     "iter_asset_slices",
     "iter_market_slices",
@@ -80,5 +99,7 @@ __all__ = [
     "read_bars",
     "run_backtest",
     "run_portfolio",
+    "run_walk_forward",
     "should_rebalance",
+    "with_strategy_params",
 ]

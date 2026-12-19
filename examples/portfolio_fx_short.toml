@@ -1,0 +1,49 @@
+# Exemple synthétique multi-devises et short ; EUR/USD est absent le 2024-01-03.
+[portfolio]
+base_currency = "USD"
+initial_cash = 10000.0
+periods_per_year = 252
+risk_free_rate = 0.0
+calendar_mode = "union"
+allow_short = true
+allow_fractional = true
+missing_order_policy = "carry"
+close_on_end = false
+borrow_rate_annual = 0.05
+margin_rate_annual = 0.02
+
+[execution]
+default_fee_bps = 1.0
+default_slippage_bps = 1.0
+cash_buffer = 0.0
+fx_fee_bps = 2.0
+
+[risk]
+max_weight = 0.60
+max_gross_exposure = 1.50
+max_net_exposure = 0.80
+rebalance_schedule = "every_bar"
+rebalance_threshold = 0.0
+
+[strategy]
+name = "cross_sectional_momentum"
+lookback = 1
+top_k = 1
+short_bottom_k = 1
+positive_only = false
+weighting = "equal"
+
+[[assets]]
+symbol = "EURO_ASSET"
+path = "data/euro_asset.csv"
+currency = "EUR"
+
+[[assets]]
+symbol = "USD_ASSET"
+path = "data/usd_asset.csv"
+currency = "USD"
+
+[[fx_rates]]
+base = "EUR"
+quote = "USD"
+path = "data/eurusd.csv"

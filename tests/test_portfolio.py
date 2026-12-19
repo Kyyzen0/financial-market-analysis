@@ -379,8 +379,9 @@ class PortfolioExecutionTests(unittest.TestCase):
         self.assertIsNone(empty.sharpe)
         json.dumps(empty.to_dict(), allow_nan=False)
 
-        with self.assertRaisesRegex(DataValidationError, "short"):
-            run_portfolio(make_universe(allow_short=True), slices=[])
+        short_empty = run_portfolio(make_universe(allow_short=True), slices=[])
+        self.assertEqual(short_empty.final_nav, short_empty.initial_cash)
+        self.assertEqual(short_empty.fills_count, 0)
         with self.assertRaisesRegex(DataValidationError, "non supportée"):
             run_portfolio(make_universe(strategy_name="unknown"), slices=[])
 

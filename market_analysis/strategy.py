@@ -2,14 +2,17 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from math import isfinite, sqrt
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from .data import DataValidationError
 from .indicators import ATR, IndicatorSnapshot
 from .models import MarketSlice
+
+if TYPE_CHECKING:
+    from .universe import UniverseSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,11 +100,20 @@ class CrossSectionalMomentumStrategy:
         self,
         symbols: Sequence[str],
         params: Mapping[str, Any] | None = None,
+        *,
+        allow_short: bool = False,
     ) -> None:
         params = params or {}
         _reject_unknown_params(
             params,
-            {"lookback", "skip_recent", "top_k", "positive_only", "weighting"},
+            {
+                "lookback",
+                "skip_recent",
+                "top_k",
+                "positive_only",
+                "weighting",
+                "short_bottom_k",
+            },
         )
         self.lookback = _param_int(params, "lookback", 20)
         self.skip_recent = _param_int(params, "skip_recent", 0)
@@ -115,6 +127,17 @@ class CrossSectionalMomentumStrategy:
                 "[strategy] clé 'top_k' : doit être un entier >= 1 ou null."
             )
         self.top_k = raw_top_k
+        raw_short_bottom_k = params.get("short_bottom_k")
+        if raw_short_bottom_k is not None:
+            if not allow_short:
+                raise DataValidationError(
+                    "[strategy] short_bottom_k exige allow_short=true."
+                )
+            if type(raw_short_bottom_k) is not int or raw_short_bottom_k < 1:
+                raise DataValidationError(
+                    "[strategy] clé 'short_bottom_k' : doit être un entier >= 1."
+                )
+        self.short_bottom_k = raw_short_bottom_k
         self.positive_only = _param_bool(params, "positive_only", True)
         weighting = params.get("weighting", "equal")
         if not isinstance(weighting, str) or weighting not in {"equal", "proportional"}:
@@ -155,18 +178,45 @@ class CrossSectionalMomentumStrategy:
             ranked = [symbol for symbol in ranked if scores[symbol] > 0.0]
         if self.top_k is not None:
             ranked = ranked[: self.top_k]
+        long_symbols = list(ranked)
+
+        short_symbols: list[str] = []
+        if self.short_bottom_k is not None and self.top_k is None:
+            short_symbols = sorted(
+                scores,
+                key=lambda symbol: (scores[symbol], symbol),
+            )[: self.short_bottom_k]
+            short_set = set(short_symbols)
+            long_symbols = [
+                symbol for symbol in long_symbols if symbol not in short_set
+            ]
+        elif self.short_bottom_k is not None:
+            long_set = set(long_symbols)
+            short_ranked = sorted(
+                (symbol for symbol in scores if symbol not in long_set),
+                key=lambda symbol: (scores[symbol], symbol),
+            )
+            short_symbols = short_ranked[: self.short_bottom_k]
 
         targets = {symbol: 0.0 for symbol in self.symbols}
-        if not ranked:
+        selected_count = len(long_symbols) + len(short_symbols)
+        if selected_count == 0:
             return targets
         if self.weighting == "proportional":
-            total_score = sum(scores[symbol] for symbol in ranked)
-            for symbol in ranked:
+            total_score = sum(scores[symbol] for symbol in long_symbols)
+            total_score += sum(abs(scores[symbol]) for symbol in short_symbols)
+            if total_score <= 0.0:
+                return targets
+            for symbol in long_symbols:
                 targets[symbol] = scores[symbol] / total_score
+            for symbol in short_symbols:
+                targets[symbol] = -abs(scores[symbol]) / total_score
         else:
-            weight = 1.0 / len(ranked)
-            for symbol in ranked:
+            weight = 1.0 / selected_count
+            for symbol in long_symbols:
                 targets[symbol] = weight
+            for symbol in short_symbols:
+                targets[symbol] = -weight
         return targets
 
 
@@ -236,3 +286,27 @@ class InverseVolatilityStrategy:
         for symbol, volatility in volatilities.items():
             targets[symbol] = (1.0 / volatility) / inverse_sum
         return targets
+
+
+def with_strategy_params(
+    universe: UniverseSpec,
+    overrides: Mapping[str, Any],
+) -> UniverseSpec:
+    """Remplace les paramètres de stratégie et les valide via le registre."""
+    from .portfolio import build_portfolio_strategy
+    from .universe import StrategySettings
+
+    if universe.strategy is None:
+        name = "equal_weight"
+        current: Mapping[str, Any] = {}
+    else:
+        name = universe.strategy.name
+        current = universe.strategy.params
+    params = dict(current)
+    params.update(overrides)
+    candidate = replace(
+        universe,
+        strategy=StrategySettings(name=name, params=params),
+    )
+    build_portfolio_strategy(candidate)
+    return candidate
